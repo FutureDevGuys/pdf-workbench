@@ -1,0 +1,116 @@
+"""Document inspection and metadata editing."""
+from __future__ import annotations
+
+from collections import Counter
+from pathlib import Path
+from typing import Dict, Optional
+
+from .errors import WorkbenchError
+from .pdfio import clone_writer, get_pdf_reader, write_pdf
+from .utils import human_size
+
+METADATA_KEYS = {
+    "title": "/Title",
+    "author": "/Author",
+    "subject": "/Subject",
+    "keywords": "/Keywords",
+    "creator": "/Creator",
+    "producer": "/Producer",
+}
+
+
+def _count_outline(items) -> int:
+    count = 0
+    for item in items or []:
+        if isinstance(item, list):
+            count += _count_outline(item)
+        else:
+            count += 1
+    return count
+
+
+def pdf_info(path: Path, password: Optional[str] = None) -> Dict:
+    """Collect a one-stop summary of a PDF: pages, sizes, security,
+    metadata, and structure counts."""
+    reader = get_pdf_reader(path, ask_password=True, password=password)
+    sizes = Counter()
+    for page in reader.pages:
+        box = page.mediabox
+        w_in, h_in = float(box.width) / 72.0, float(box.height) / 72.0
+        if page.rotation % 180 == 90:
+            w_in, h_in = h_in, w_in
+        sizes[(round(w_in, 2), round(h_in, 2))] += 1
+    meta = {}
+    try:
+        for label, key in METADATA_KEYS.items():
+            value = (reader.metadata or {}).get(key)
+            if value:
+                meta[label] = str(value)
+    except Exception:
+        pass
+    try:
+        outline_count = _count_outline(reader.outline)
+    except Exception:
+        outline_count = 0
+    try:
+        attachment_count = len(reader.attachments)
+    except Exception:
+        attachment_count = 0
+    try:
+        field_count = len(reader.get_fields() or {})
+    except Exception:
+        field_count = 0
+    return {
+        "path": str(Path(path).resolve()),
+        "file_size": Path(path).stat().st_size,
+        "pdf_version": getattr(reader, "pdf_header", "") or "",
+        "pages": len(reader.pages),
+        "page_sizes": sizes.most_common(),
+        "encrypted": reader.is_encrypted,
+        "metadata": meta,
+        "bookmarks": outline_count,
+        "attachments": attachment_count,
+        "form_fields": field_count,
+    }
+
+
+def format_info(info: Dict) -> str:
+    lines = [
+        f"File:        {info['path']}",
+        f"Size:        {human_size(info['file_size'])}",
+        f"PDF version: {info['pdf_version'] or 'unknown'}",
+        f"Pages:       {info['pages']}",
+    ]
+    for (w, h), count in info["page_sizes"]:
+        lines.append(f"  {count:>4} page(s) at {w} x {h} in")
+    lines.append(f"Encrypted:   {'yes' if info['encrypted'] else 'no'}")
+    lines.append(f"Bookmarks:   {info['bookmarks']}")
+    lines.append(f"Attachments: {info['attachments']}")
+    lines.append(f"Form fields: {info['form_fields']}")
+    if info["metadata"]:
+        lines.append("Metadata:")
+        for key, value in info["metadata"].items():
+            lines.append(f"  {key:<9} {value}")
+    else:
+        lines.append("Metadata:    (none)")
+    return "\n".join(lines)
+
+
+def set_metadata(input_pdf: Path, output: Path, updates: Dict[str, str],
+                 clear: bool = False, password: Optional[str] = None) -> Path:
+    """Set document metadata fields (title, author, subject, keywords,
+    creator, producer). ``clear`` wipes existing metadata first."""
+    unknown = set(k.lower() for k in updates) - set(METADATA_KEYS)
+    if unknown:
+        raise WorkbenchError(
+            "Unknown metadata field(s): " + ", ".join(sorted(unknown))
+            + ". Choose from: " + ", ".join(sorted(METADATA_KEYS)))
+    reader = get_pdf_reader(input_pdf, ask_password=True, password=password)
+    writer = clone_writer(reader)
+    if clear:
+        try:
+            writer.metadata = {}
+        except Exception:
+            pass
+    writer.add_metadata({METADATA_KEYS[k.lower()]: v for k, v in updates.items()})
+    return write_pdf(writer, output)

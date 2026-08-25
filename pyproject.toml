@@ -1,0 +1,55 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pdf-workbench"
+description = "Local PDF power tools: combine, split, edit, stamp, secure, and inspect PDFs - no Acrobat required."
+readme = "README.md"
+requires-python = ">=3.9"
+authors = [{ name = "PDF Workbench contributors" }]
+license = "MIT OR Apache-2.0"
+license-files = ["LICENSE-MIT", "LICENSE-APACHE"]
+keywords = ["pdf", "merge", "split", "watermark", "encrypt", "toolkit"]
+classifiers = [
+    "Environment :: Console",
+    "Intended Audience :: End Users/Desktop",
+    "Programming Language :: Python :: 3",
+    "Topic :: Office/Business",
+]
+urls = { Homepage = "https://github.com/FutureDevGuys/pdf-workbench", Documentation = "https://github.com/FutureDevGuys/pdf-workbench#readme", Issues = "https://github.com/FutureDevGuys/pdf-workbench/issues" }
+dependencies = [
+    "pypdf[crypto]>=4.0",
+    "Pillow>=10.0",
+    "reportlab>=4.0",
+]
+dynamic = ["version"]
+
+[project.optional-dependencies]
+render = ["pypdfium2>=4.0"]
+dev = ["pytest>=7.0", "pypdfium2>=4.0", "ruff>=0.12"]
+
+[project.scripts]
+pdf-workbench = "pdfworkbench.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.dynamic]
+version = { attr = "pdfworkbench.__version__" }
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+
+[tool.ruff]
+line-length = 100
+target-version = "py39"
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I"]
+
+[tool.ruff.lint.per-file-ignores]
+# The argparse builder intentionally uses "positional; shared-options" lines.
+"src/pdfworkbench/cli.py" = ["E702"]
+"src/pdfworkbench/menu.py" = ["E702"]
