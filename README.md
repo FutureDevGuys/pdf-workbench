@@ -30,11 +30,7 @@ get `name_2.pdf`, `name_3.pdf`, ...).
 
 ## Install
 
-```bash
-python -m pip install pdf-workbench
-# optional PDF-to-image rendering
-python -m pip install 'pdf-workbench[render]'
-```
+Download the wheel and `SHA256SUMS` from the [latest release](https://github.com/FutureDevGuys/pdf-workbench/releases/latest), verify the wheel, and install it with `python -m pip install ./pdf_workbench-*.whl`. Install `pypdfium2` alongside the wheel when PDF-to-image rendering is needed.
 
 This installs the `pdf-workbench` command.
 
@@ -65,7 +61,7 @@ pdf-workbench watermark in.pdf --text "DRAFT {date}" -o draft.pdf
 pdf-workbench pagenum in.pdf --template "Page {n} of {total}" -o numbered.pdf
 pdf-workbench bates in.pdf --template "{bates}" --bates-prefix "CASE-" -o stamped.pdf
 pdf-workbench batch watermark *.pdf --text "ARCHIVE COPY" -O stamped/
-pdf-workbench encrypt in.pdf --set-password s3cret --allow print,copy -o locked.pdf
+pdf-workbench encrypt in.pdf --set-password --allow print,copy -o locked.pdf
 pdf-workbench forms form.pdf --fill name="Jane Doe" --flatten -o done.pdf
 pdf-workbench compare v1.pdf v2.pdf --visual
 pdf-workbench repair damaged.pdf -o fixed.pdf
@@ -170,4 +166,4 @@ See [SECURITY.md](SECURITY.md) for private vulnerability reporting and [docs/doc
 
 ## Contributing and license
 
-See [CONTRIBUTING.md](CONTRIBUTING.md). PDF Workbench is available under your choice of the [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE) license, subject to completion of the publication license audit.
+See [CONTRIBUTING.md](CONTRIBUTING.md). PDF Workbench is available under your choice of the [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE) license. Direct dependency licensing is summarized in [docs/dependency-licenses.md](docs/dependency-licenses.md), and the release-integrity procedure is documented in [docs/releasing.md](docs/releasing.md).

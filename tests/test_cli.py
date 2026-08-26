@@ -1,5 +1,6 @@
 """End-to-end CLI tests: every subcommand through cli.main()."""
 import json
+from unittest.mock import patch
 
 import pytest
 from conftest import ASSET_PAGE_COUNT
@@ -212,6 +213,23 @@ def test_encrypt_with_allow(invoice_pdf, tmp_path):
     out = tmp_path / "e.pdf"
     assert run("encrypt", invoice_pdf, "--set-password", "pw",
                "--allow", "print,copy", "-o", out) == 0
+
+
+def test_encrypt_prompts_when_password_value_is_omitted(invoice_pdf, tmp_path):
+    out = tmp_path / "prompted.pdf"
+    with patch("pdfworkbench.cli.getpass.getpass", side_effect=["pw123", "pw123"]):
+        assert run("encrypt", invoice_pdf, "--set-password", "-o", out) == 0
+    reader = PdfReader(str(out))
+    assert reader.is_encrypted
+    assert reader.decrypt("pw123") != 0
+
+
+def test_encrypt_rejects_mismatched_prompted_passwords(invoice_pdf, tmp_path, capsys):
+    out = tmp_path / "mismatch.pdf"
+    with patch("pdfworkbench.cli.getpass.getpass", side_effect=["first", "second"]):
+        assert run("encrypt", invoice_pdf, "--set-password", "-o", out) == 1
+    assert "Passwords do not match" in capsys.readouterr().err
+    assert not out.exists()
 
 
 def test_meta_show_and_set(invoice_pdf, tmp_path, capsys):

@@ -7,6 +7,7 @@ and ``menu`` keep working even when requirements are missing.
 from __future__ import annotations
 
 import argparse
+import getpass
 import json
 import sys
 from pathlib import Path
@@ -126,8 +127,8 @@ def _opts_stamp(p):
 
 
 def _opts_encrypt(p):
-    p.add_argument("--set-password", required=True, metavar="PW",
-                   help="Password required to open the PDF.")
+    p.add_argument("--set-password", required=True, nargs="?", const="", metavar="PW",
+                   help="Password required to open the PDF; omit PW to prompt without exposing it in process arguments.")
     p.add_argument("--owner-password", metavar="PW",
                    help="Separate permissions password (default: same as --set-password).")
     p.add_argument("--allow", metavar="LIST",
@@ -186,8 +187,23 @@ def _run_stamp(pdf, out, args):
 def _run_encrypt(pdf, out, args):
     from .security import encrypt_pdf
     allow = [a for a in (args.allow or "").split(",") if a.strip()] if args.allow else None
-    return encrypt_pdf(pdf, out, args.set_password, args.owner_password, allow,
+    return encrypt_pdf(pdf, out, _new_password(args), args.owner_password, allow,
                        args.algorithm, password=args.password)
+
+
+def _new_password(args) -> str:
+    if args.set_password:
+        return args.set_password
+    cached = getattr(args, "_prompted_set_password", None)
+    if cached:
+        return cached
+    password = getpass.getpass("New password: ")
+    if not password:
+        raise WorkbenchError("A non-empty password is required to encrypt.")
+    if password != getpass.getpass("Repeat password: "):
+        raise WorkbenchError("Passwords do not match.")
+    args._prompted_set_password = password
+    return password
 
 
 def _run_decrypt(pdf, out, args):
@@ -675,7 +691,7 @@ def cmd_encrypt(args) -> int:
     pdf = Path(args.pdf).expanduser().resolve()
     out = _out_pdf(args, pdf.with_name(f"{pdf.stem}_encrypted.pdf"))
     allow = [a for a in (args.allow or "").split(",") if a.strip()] if args.allow else None
-    output = encrypt_pdf(pdf, out, args.set_password, args.owner_password, allow,
+    output = encrypt_pdf(pdf, out, _new_password(args), args.owner_password, allow,
                          args.algorithm, password=args.password)
     return _finish(output, open_output=args.open_output)
 
