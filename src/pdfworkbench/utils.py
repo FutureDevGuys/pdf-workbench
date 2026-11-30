@@ -6,7 +6,7 @@ import re
 import subprocess
 import sys
 from pathlib import Path
-from typing import Dict, List, Tuple
+from typing import Dict, Iterator, List, Tuple
 
 from .errors import WorkbenchError
 
@@ -70,15 +70,21 @@ def discover_supported_files(folder: Path, recursive: bool = False,
     return sorted(files, key=natural_sort_key)
 
 
+def numbered_output_paths(path: Path) -> Iterator[Path]:
+    """Yield the normal output name, then its _2, _3, ... alternatives."""
+    yield path
+    for i in range(2, 10000):
+        yield path.with_name(f"{path.stem}_{i}{path.suffix}")
+
+
 def safe_path(path: Path, suffix: str, overwrite: bool = False) -> Path:
     """Return path with the right suffix; auto-number instead of clobbering."""
     if path.suffix.lower() != suffix:
         path = path.with_suffix(suffix)
     path.parent.mkdir(parents=True, exist_ok=True)
-    if overwrite or not path.exists():
+    if overwrite:
         return path
-    for i in range(2, 10000):
-        candidate = path.with_name(f"{path.stem}_{i}{path.suffix}")
+    for candidate in numbered_output_paths(path):
         if not candidate.exists():
             return candidate
     raise WorkbenchError(f"Could not find an unused output name for {path}")
