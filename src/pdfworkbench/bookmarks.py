@@ -7,6 +7,7 @@ from typing import List, Optional, Tuple
 
 from .errors import WorkbenchError
 from .pdfio import clone_writer, get_pdf_reader, write_pdf
+from .utils import parse_whole_number
 
 # (level, title, 1-based page or None)
 BookmarkEntry = Tuple[int, str, Optional[int]]
@@ -40,7 +41,7 @@ def _list_bookmarks_from_reader(reader) -> List[BookmarkEntry]:
 
 
 def read_bookmarks_csv(csv_path: Path) -> List[BookmarkEntry]:
-    """CSV columns: title, page, and optional level (0 = top)."""
+    """CSV columns: title, whole-number page, and optional whole-number level (0 = top)."""
     if not csv_path.exists():
         raise WorkbenchError(f"Bookmark CSV not found: {csv_path}")
     with csv_path.open("r", newline="", encoding="utf-8-sig") as fh:
@@ -53,17 +54,18 @@ def read_bookmarks_csv(csv_path: Path) -> List[BookmarkEntry]:
         raise WorkbenchError("Bookmark CSV missing column(s): " + ", ".join(sorted(missing)))
     entries: List[BookmarkEntry] = []
     for i, row in enumerate(rows, 1):
-        title = str(row.get("title", "")).strip()
+        title = (row.get("title") or "").strip()
         if not title:
             raise WorkbenchError(f"Bookmark CSV row {i}: title is blank.")
         try:
-            page = int(float(str(row.get("page", "")).strip()))
-        except (TypeError, ValueError) as exc:
-            raise WorkbenchError(f"Bookmark CSV row {i}: page must be a number.") from exc
+            page = parse_whole_number(row.get("page") or "")
+        except ValueError as exc:
+            raise WorkbenchError(f"Bookmark CSV row {i}: page {exc}.") from exc
+        level_text = (row.get("level") or "").strip()
         try:
-            level = int(float(str(row.get("level") or 0).strip() or 0))
-        except (TypeError, ValueError):
-            level = 0
+            level = parse_whole_number(level_text) if level_text else 0
+        except ValueError as exc:
+            raise WorkbenchError(f"Bookmark CSV row {i}: level {exc}.") from exc
         entries.append((max(0, level), title, page))
     return entries
 
