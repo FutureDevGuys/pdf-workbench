@@ -90,7 +90,7 @@ def test_build_bad_source_page(manifest_csv, tmp_path):
     rows = read_rows(manifest_csv)
     rows[0]["source_page"] = "banana"
     write_rows(manifest_csv, rows)
-    with pytest.raises(WorkbenchError, match="must be a number"):
+    with pytest.raises(WorkbenchError, match="source_page must be a finite whole number"):
         build_from_manifest(manifest_csv, tmp_path / "x.pdf")
 
 

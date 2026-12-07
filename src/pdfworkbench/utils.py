@@ -5,6 +5,7 @@ import os
 import re
 import subprocess
 import sys
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Dict, Iterator, List, Tuple
 
@@ -125,6 +126,25 @@ def open_default(path: Path) -> None:
         subprocess.Popen(["open", str(path)])
     else:
         subprocess.Popen(["xdg-open", str(path)])
+
+
+def parse_whole_number(text: str) -> int:
+    """Read an exact integer, including decimal spreadsheet forms like '2.0'."""
+    text = text.strip()
+    try:
+        # Check existing numeric syntax only: Decimal accepts malformed
+        # underscore placement. Its exact value is used for all decisions.
+        float(text)
+        number = Decimal(text)
+    except (InvalidOperation, ValueError) as exc:
+        raise ValueError("must be a finite whole number") from exc
+    if not number.is_finite() or number != number.to_integral_value():
+        raise ValueError("must be a finite whole number")
+    # Keep the useful magnitude of the previous float-based parser without
+    # expanding huge exponents into unbounded integers.
+    if number and number.adjusted() > 308:
+        raise ValueError("is too large")
+    return int(number)
 
 
 def normalize_rotation(value) -> int:

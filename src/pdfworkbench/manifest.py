@@ -28,6 +28,7 @@ from .utils import (
     is_yes_value,
     normalize_rotation,
     numbered_output_paths,
+    parse_whole_number,
     rel_or_abs,
     safe_csv,
 )
@@ -145,18 +146,24 @@ def _replace_manifest(staged: Path, target: Path) -> None:
     staged.replace(target)
 
 
-def load_manifest_rows(manifest_csv: Path, sort_by_order: bool = False) -> List[dict]:
+def _indexed_manifest_rows(
+    manifest_csv: Path, sort_by_order: bool
+) -> List[Tuple[int, dict]]:
     if not manifest_csv.exists():
         raise WorkbenchError(f"Manifest not found: {manifest_csv}")
     with manifest_csv.open("r", newline="", encoding="utf-8-sig") as fh:
-        rows = list(csv.DictReader(fh))
+        reader = csv.DictReader(fh)
+        # Diagnostics use the raw CSV line before filtering or sorting:
+        # for a quoted multiline field this is the record's ending line.
+        rows = [(reader.line_num, row) for row in reader]
+        fields = reader.fieldnames or []
     if not rows:
         raise WorkbenchError("Manifest is empty.")
     required = {"include", "source_file", "source_type", "source_page", "rotation"}
-    missing = required - set(rows[0].keys())
+    missing = required - set(fields)
     if missing:
         raise WorkbenchError("Manifest missing required column(s): " + ", ".join(sorted(missing)))
-    rows = [r for r in rows if is_yes_value(r.get("include"))]
+    included = [(index, row) for index, row in rows if is_yes_value(row.get("include"))]
     if sort_by_order:
         def key(pair):
             index, row = pair
@@ -164,8 +171,12 @@ def load_manifest_rows(manifest_csv: Path, sort_by_order: bool = False) -> List[
                 return (float(str(row.get("order", "")).strip()), index)
             except (TypeError, ValueError):
                 return (float("inf"), index)
-        rows = [row for _, row in sorted(enumerate(rows), key=key)]
-    return rows
+        included.sort(key=key)
+    return included
+
+
+def load_manifest_rows(manifest_csv: Path, sort_by_order: bool = False) -> List[dict]:
+    return [row for _, row in _indexed_manifest_rows(manifest_csv, sort_by_order)]
 
 
 def resolve_manifest_source(source_file: str, manifest_csv: Path) -> Path:
@@ -175,11 +186,26 @@ def resolve_manifest_source(source_file: str, manifest_csv: Path) -> Path:
     return path.expanduser().resolve()
 
 
+def _manifest_cell(row: dict, index: int, column: str) -> str:
+    value = row.get(column)
+    if value is None:
+        raise WorkbenchError(f"Manifest row {index}: {column} is missing.")
+    return value
+
+
+def _whole_manifest_cell(row: dict, index: int, column: str) -> int:
+    value = _manifest_cell(row, index, column)
+    try:
+        return parse_whole_number(value)
+    except ValueError as exc:
+        raise WorkbenchError(f"Manifest row {index}: {column} {exc}.") from exc
+
+
 def build_from_manifest(manifest_csv: Path, output: Path,
                         opts: Optional[ImageOptions] = None, sort_by_order: bool = False,
                         audit: bool = True) -> Tuple[Path, Optional[Path]]:
     opts = opts or ImageOptions()
-    rows = load_manifest_rows(manifest_csv, sort_by_order)
+    rows = _indexed_manifest_rows(manifest_csv, sort_by_order)
     if not rows:
         raise WorkbenchError("Manifest has no included rows.")
     writer = PdfWriter()
@@ -187,16 +213,26 @@ def build_from_manifest(manifest_csv: Path, output: Path,
     pw_cache: Dict[str, str] = {}
     reader_cache: Dict[str, PdfReader] = {}
     out_page = 0
-    for idx, row in enumerate(rows, start=1):
-        src = resolve_manifest_source(row.get("source_file", ""), manifest_csv)
+    for idx, row in rows:
+        _manifest_cell(row, idx, "include")
+        source_file = _manifest_cell(row, idx, "source_file")
+        if not clean_path_text(source_file):
+            raise WorkbenchError(f"Manifest row {idx}: source_file is missing.")
+        src = resolve_manifest_source(source_file, manifest_csv)
         if not src.exists():
             raise WorkbenchError(f"Manifest row {idx}: source not found: {src}")
+        src_page = _whole_manifest_cell(row, idx, "source_page")
+        if src_page < 1:
+            raise WorkbenchError(f"Manifest row {idx}: source_page must be a positive whole number.")
+        angle = _whole_manifest_cell(row, idx, "rotation")
         try:
-            src_page = int(float(str(row.get("source_page", "")).strip()))
-        except (TypeError, ValueError) as exc:
-            raise WorkbenchError(f"Manifest row {idx}: source_page must be a number") from exc
-        rotation = normalize_rotation(row.get("rotation", 0))
-        stype = str(row.get("source_type", "")).strip().lower()
+            # Reduce while still exact, before calling the general rotation parser.
+            rotation = normalize_rotation(angle % 360)
+        except WorkbenchError as exc:
+            raise WorkbenchError(
+                f"Manifest row {idx}: rotation must be a multiple of 90 degrees."
+            ) from exc
+        stype = _manifest_cell(row, idx, "source_type").strip().lower()
         if stype not in {"pdf", "image"}:
             stype = "pdf" if src.suffix.lower() in PDF_EXTS else "image"
         if stype == "pdf":
@@ -208,7 +244,7 @@ def build_from_manifest(manifest_csv: Path, output: Path,
             add_image_pages(writer, src, opts, frame_number=src_page, rotation=rotation)
         out_page += 1
         audit_rows.append(AuditRow(out_page, str(src), str(src_page), stype,
-                                   rotation, str(row.get("note", ""))))
+                                   rotation, row.get("note") or ""))
     write_pdf(writer, output)
     audit_path = write_audit_csv(output, audit_rows, "build-from-manifest") if audit else None
     return output, audit_path
