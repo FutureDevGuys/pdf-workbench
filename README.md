@@ -34,12 +34,15 @@ Download the wheel and `SHA256SUMS` from the [latest release](https://github.com
 
 This installs the `pdf-workbench` command.
 
-For development or an unpublished staging build, clone this repository and run `python -m pip install .`. The source checkout also provides `python run.py` and the Windows launcher for local testing.
+For development or an unpublished staging build, clone this repository and run `python -m pip install .`. To run from the checkout, use `python run.py` or the Windows batch launchers.
 
 Requirements: Python 3.9+, `pypdf[crypto]`, `Pillow`, `reportlab`
 (and optionally `pypdfium2` for `pdf-to-images`).
 
-Linux is the validated runtime. The Windows launchers are staging conveniences until native Windows acceptance is complete.
+CI runs the Linux test suite on Python 3.9 and 3.13. On Windows Server 2025 x64 with
+Python 3.13, CI tests a clean install of a wheel built from source and runs both
+source-checkout batch launchers through `cmd.exe`. These checks do not cover Explorer
+double-click launches, other Windows/Python combinations, or downloaded release assets.
 
 ## Quick start
 
