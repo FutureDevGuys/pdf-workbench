@@ -21,7 +21,7 @@ Three ways to use it:
 | **Convert** | Images → PDFs (JPG/PNG/WEBP/BMP/TIFF/GIF incl. multi-frame), PDF → PNG/JPEG images, extract text, extract embedded images, OCR scanned PDFs (drives `ocrmypdf`) |
 | **Stamp** | Text watermarks (any angle/opacity, over or under content), page numbers, Bates numbering, image stamps (logo/signature); `{date}`, `{time}`, `{file}` placeholders |
 | **Secure** | Encrypt (AES-256), set permissions (print/copy/modify/annotate/forms), decrypt documents you are authorized to unlock |
-| **Inspect** | Document info (pages, sizes, security, structure), compare two PDFs (text + visual diff), view/edit metadata, bookmarks (list / add from CSV), attachments (list / extract / add), form fields (list / fill / flatten); `--json` output for scripting |
+| **Inspect** | Document info (pages, sizes, security, structure), compare page counts and extracted text (with optional visual overlays), view/edit metadata, bookmarks (list / add from CSV), attachments (list / extract / add), form fields (list / fill / flatten); `--json` output for scripting |
 | **Maintain** | Optimize (lossless), recompress embedded images (lossy, much smaller), repair damaged PDFs, batch any stamp/secure/transform operation over many files, audit CSV mapping every output page to its source |
 
 Every output is written next to your files with a safe name — existing
@@ -72,9 +72,16 @@ pdf-workbench optimize big.pdf --image-quality 70 -o smaller.pdf
 ```
 
 Run `pdf-workbench COMMAND --help` for every option of a command.
-`compare` exits 0 when documents match and 1 when they differ, so it
-works in scripts and CI. `info`, `bookmarks`, `attachments`, `forms`,
-and `compare` accept `--json` for machine-readable output.
+`compare` exits 0 when page counts and extracted text match, or 1 when
+they differ. `--visual` writes overlays for the first 50 paired pages with
+text differences; it does not change the verdict. Two scans can look
+different and still return 0. To compare the words in image-only scans,
+run `pdf-workbench ocr` on each file first and compare the searchable PDFs.
+
+`info`, `bookmarks`, `attachments`, `forms`,
+and `compare` accept `--json` for machine-readable output. With
+`compare --json --visual`, `visual_outputs` lists the overlay files
+actually written, or is empty when none were written.
 
 `pdf-to-images` numbers each occupied page image name separately. Pass
 `--overwrite` to replace the original page image names instead.
