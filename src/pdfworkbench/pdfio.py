@@ -3,6 +3,9 @@ from __future__ import annotations
 
 import datetime as dt
 import getpass
+import os
+import stat
+import tempfile
 from pathlib import Path
 from typing import Dict, Optional
 
@@ -89,8 +92,37 @@ def write_pdf(writer: PdfWriter, output: Path) -> Path:
         "/Producer": PRODUCER,
         "/CreationDate": dt.datetime.now().strftime("D:%Y%m%d%H%M%S"),
     })
-    with output.open("wb") as fh:
-        writer.write(fh)
+    # Resolve the final symlink, just as opening the output for writing would.
+    target = output.resolve()
+    try:
+        previous = target.stat()
+    except FileNotFoundError:
+        previous = None
+    if previous is not None:
+        if not stat.S_ISREG(previous.st_mode) or previous.st_nlink != 1:
+            raise WorkbenchError(f"Cannot atomically replace {output}: choose a regular file "
+                                 "without additional hard links, or a new output name.")
+        # A writable parent does not imply permission to overwrite this file.
+        os.close(os.open(target, os.O_WRONLY))
+
+    # Private staging on the destination filesystem. Creating the file normally
+    # honors the process umask for new outputs; a failed write or close never
+    # exposes partial bytes under the destination name.
+    with tempfile.TemporaryDirectory(prefix=".pdfworkbench-", dir=target.parent) as folder:
+        staged = Path(folder) / "result.pdf"
+        with staged.open("wb") as fh:
+            writer.write(fh)
+        if previous is not None:
+            if os.name == "posix":
+                created = staged.stat()
+                if (created.st_uid, created.st_gid) != (previous.st_uid, previous.st_gid):
+                    raise WorkbenchError("Cannot preserve output ownership; choose a new output name.")
+                if hasattr(os, "listxattr") and any(
+                    "system.posix_acl_access" in os.listxattr(p) for p in (target, staged)
+                ):
+                    raise WorkbenchError("Cannot preserve a custom access ACL; choose a new output name.")
+            staged.chmod(previous.st_mode & 0o777)
+        staged.replace(target)
     return output
 
 
