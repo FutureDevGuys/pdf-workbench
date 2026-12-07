@@ -51,7 +51,7 @@ def test_read_bookmarks_csv_errors(tmp_path):
         read_bookmarks_csv(missing_col)
     bad_page = tmp_path / "b.csv"
     bad_page.write_text("title,page\nX,abc\n", encoding="utf-8")
-    with pytest.raises(WorkbenchError, match="page must be a number"):
+    with pytest.raises(WorkbenchError, match="page must be a finite whole number"):
         read_bookmarks_csv(bad_page)
     blank_title = tmp_path / "c.csv"
     blank_title.write_text("title,page\n,1\n", encoding="utf-8")
