@@ -78,7 +78,7 @@ def combine_files(files: Sequence[Path], output: Path, opts: Optional[ImageOptio
             raise WorkbenchError(f"Unsupported file type: {path}")
         if bookmarks:
             try:
-                writer.add_outline_item(path.stem, first_page_index)
+                writer.add_outline_item(title=path.stem, page_number=first_page_index)
             except Exception:
                 pass
     write_pdf(writer, output)
