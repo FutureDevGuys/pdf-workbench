@@ -76,7 +76,7 @@ def add_bookmarks(input_pdf: Path, output: Path, entries: List[BookmarkEntry],
         if page is None or page < 1 or page > total:
             raise WorkbenchError(f"Bookmark '{title}': page {page} is outside 1-{total}.")
         parent = parents[level - 1] if 0 < level <= len(parents) else None
-        ref = writer.add_outline_item(title, page - 1, parent=parent)
+        ref = writer.add_outline_item(title=title, page_number=page - 1, parent=parent)
         del parents[level:]
         parents.append(ref)
     return write_pdf(writer, output)
