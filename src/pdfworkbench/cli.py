@@ -483,18 +483,22 @@ def cmd_compare(args) -> int:
     first = Path(args.first).expanduser().resolve()
     second = Path(args.second).expanduser().resolve()
     result = compare_pdfs(first, second, password=args.password)
-    if args.json:
-        payload = dict(result, diffs={str(k): v for k, v in result["diffs"].items()})
-        print(json.dumps(payload, indent=2))
-    else:
+    if not args.json:
         print(format_compare(result, show_diffs=not args.summary))
+    visual_outputs = []
     if args.visual and not result["identical"]:
         folder = Path(args.output_folder).expanduser() if args.output_folder \
             else first.parent / f"{first.stem}_vs_{second.stem}_diff"
         pages = result["differing_pages"][:50]
-        outs = render_visual_diffs(first, second, folder, pages,
-                                   password=args.password)
-        print(f"Visual diff image(s): {len(outs)} in {folder}")
+        visual_outputs = render_visual_diffs(first, second, folder, pages,
+                                             password=args.password)
+        if not args.json:
+            print(f"Visual diff image(s): {len(visual_outputs)} in {folder}")
+    if args.json:
+        payload = dict(result, diffs={str(k): v for k, v in result["diffs"].items()})
+        if args.visual:
+            payload["visual_outputs"] = [str(path) for path in visual_outputs]
+        print(json.dumps(payload, indent=2))
     return 0 if result["identical"] else 1
 
 
@@ -1084,7 +1088,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help="List differing pages without printing the text diffs.")
     p.add_argument("--visual", action="store_true",
                    help="Also write difference images (needs optional pypdfium2).")
-    p.add_argument("--json", action="store_true", help="Machine-readable output.")
+    p.add_argument("--json", action="store_true",
+                   help="Machine-readable output, including image paths with --visual.")
     p.add_argument("-O", "--output-folder", metavar="FOLDER",
                    help="Folder for --visual diff images.")
     _add_password(p)
