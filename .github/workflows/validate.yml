@@ -21,7 +21,20 @@ jobs:
           python-version: ${{ matrix.python }}
       - run: python -m pip install --disable-pip-version-check '.[dev]'
       - run: python -m ruff check .
-      - run: python -m pytest
+      - name: Test the checkout
+        if: matrix.python != '3.13'
+        run: python -m pytest
+      - name: Test the unpacked source distribution
+        if: matrix.python == '3.13'
+        run: |
+          python -m pip install --disable-pip-version-check build
+          work="$(mktemp -d)"
+          python -m build --sdist --outdir "$work/dist"
+          mkdir "$work/unpacked"
+          tar -xzf "$work"/dist/*.tar.gz -C "$work/unpacked"
+          cd "$work"/unpacked/pdf_workbench-*
+          test -f src/pdfworkbench/__init__.py
+          PYTHONPATH="$PWD/src" python -m pytest
 
   windows-wheel-smoke:
     runs-on: windows-2025
