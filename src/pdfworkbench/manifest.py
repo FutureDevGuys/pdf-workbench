@@ -7,8 +7,12 @@ without a GUI: Excel becomes the page organizer.
 from __future__ import annotations
 
 import csv
+import os
+import stat
+import tempfile
+from contextlib import suppress
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import BinaryIO, Dict, List, Optional, Sequence, Tuple
 
 from pypdf import PdfReader, PdfWriter
 
@@ -23,6 +27,7 @@ from .utils import (
     discover_supported_files,
     is_yes_value,
     normalize_rotation,
+    numbered_output_paths,
     rel_or_abs,
     safe_csv,
 )
@@ -34,18 +39,31 @@ DEFAULT_MANIFEST_NAME = "pdf_manifest.csv"
 
 def create_manifest(folder: Path, manifest_csv: Path, recursive: bool = False,
                     include_generated: bool = False, overwrite: bool = False) -> Path:
+    """Generate the next CSV without changing any manifest until all rows are written."""
     files = discover_supported_files(folder, recursive, include_generated)
     if not files:
         raise WorkbenchError(f"No supported files found in {folder}")
-    manifest_csv = safe_csv(manifest_csv, overwrite)
+    # Normalize the requested name without picking a numbered path yet.
+    requested = safe_csv(manifest_csv, overwrite=True)
+    target = requested.resolve() if overwrite else requested
+    with tempfile.TemporaryDirectory(prefix=".pdfworkbench-", dir=target.parent) as scratch:
+        staged = Path(scratch) / "manifest.csv"
+        _write_manifest_rows(staged, requested.parent, files)
+        if not overwrite:
+            return _publish_numbered_manifest(staged, requested)
+        _replace_manifest(staged, target)
+    return requested
+
+
+def _write_manifest_rows(staged: Path, manifest_folder: Path, files: Sequence[Path]) -> None:
     pw_cache: Dict[str, str] = {}
     order = 1
-    with manifest_csv.open("w", newline="", encoding="utf-8-sig") as fh:
+    with staged.open("w", newline="", encoding="utf-8-sig") as fh:
         writer = csv.DictWriter(fh, fieldnames=MANIFEST_FIELDS)
         writer.writeheader()
         for path in files:
             stype = "pdf" if path.suffix.lower() in PDF_EXTS else "image"
-            rel = rel_or_abs(path, manifest_csv.parent)
+            rel = rel_or_abs(path, manifest_folder)
             try:
                 pages = count_source_pages(path, pw_cache, ask_password=True)
             except WorkbenchError as exc:
@@ -59,7 +77,72 @@ def create_manifest(folder: Path, manifest_csv: Path, recursive: bool = False,
                                  "source_type": stype, "source_page": page,
                                  "rotation": 0, "note": ""})
                 order += 1
-    return manifest_csv
+
+
+def _publish_numbered_manifest(staged: Path, requested: Path) -> Path:
+    for candidate in numbered_output_paths(requested):
+        try:
+            stream = candidate.open("xb")
+        except FileExistsError:
+            continue
+        except PermissionError:
+            # Windows can report an occupied directory as permission denied.
+            try:
+                candidate.lstat()
+            except OSError:
+                pass
+            else:
+                continue
+            raise
+        _replace_reserved_manifest(staged, candidate, stream)
+        return candidate
+    raise WorkbenchError(f"Could not find an unused output name for {requested}")
+
+
+def _replace_reserved_manifest(staged: Path, target: Path, stream: BinaryIO) -> None:
+    owned = None
+    try:
+        with stream:
+            owned = os.fstat(stream.fileno())
+        if not os.path.samestat(owned, target.lstat()):
+            raise WorkbenchError(f"Output was replaced during manifest export: {target}")
+        staged.replace(target)
+    except BaseException:
+        with suppress(OSError):
+            if owned is not None and os.path.samestat(owned, target.lstat()):
+                target.unlink()
+        raise
+
+
+def _replace_manifest(staged: Path, target: Path) -> None:
+    try:
+        previous = target.lstat()
+    except FileNotFoundError:
+        # The name was free when checked; only publish if we can reserve it.
+        try:
+            stream = target.open("xb")
+        except FileExistsError as exc:
+            raise WorkbenchError(f"Output appeared during manifest export: {target}") from exc
+        _replace_reserved_manifest(staged, target, stream)
+        return
+
+    if not stat.S_ISREG(previous.st_mode) or previous.st_nlink != 1:
+        raise WorkbenchError(f"Cannot atomically replace {target}: choose a regular file "
+                             "without additional hard links, or a new output name.")
+    # Do not grant overwrite just because the containing directory is writable.
+    os.close(os.open(target, os.O_WRONLY))
+    if os.name == "posix":
+        created = staged.stat()
+        if (created.st_uid, created.st_gid) != (previous.st_uid, previous.st_gid):
+            raise WorkbenchError("Cannot preserve output ownership; choose a new output name.")
+        if hasattr(os, "listxattr") and any(
+            "system.posix_acl_access" in os.listxattr(path) for path in (target, staged)
+        ):
+            raise WorkbenchError("Cannot preserve a custom access ACL; choose a new output name.")
+    staged.chmod(previous.st_mode & 0o777)
+    if not os.path.samestat(previous, target.lstat()):
+        raise WorkbenchError(f"Output was replaced during manifest export: {target}")
+    staged.replace(target)
 
 
 def load_manifest_rows(manifest_csv: Path, sort_by_order: bool = False) -> List[dict]:
