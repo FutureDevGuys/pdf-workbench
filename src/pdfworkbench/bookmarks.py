@@ -14,7 +14,11 @@ BookmarkEntry = Tuple[int, str, Optional[int]]
 
 def list_bookmarks(path: Path, password: Optional[str] = None) -> List[BookmarkEntry]:
     reader = get_pdf_reader(path, ask_password=True, password=password)
+    return _list_bookmarks_from_reader(reader)
 
+
+def _list_bookmarks_from_reader(reader) -> List[BookmarkEntry]:
+    """Collect outline entries from an already-open reader."""
     def walk(items, level: int) -> List[BookmarkEntry]:
         found: List[BookmarkEntry] = []
         for item in items or []:
