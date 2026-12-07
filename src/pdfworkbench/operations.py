@@ -409,12 +409,12 @@ def split_pdf_by_bookmarks(input_pdf: Path, output_folder: Path,
     """Split at every top-level bookmark; parts are named after the
     bookmark titles. Pages before the first bookmark become a
     'front_matter' part."""
-    from .bookmarks import list_bookmarks
+    from .bookmarks import _list_bookmarks_from_reader
     reader = get_pdf_reader(input_pdf, ask_password=True, password=password)
     total = len(reader.pages)
     tops: List[Tuple[str, int]] = []
     seen_pages = set()
-    for level, title, page in list_bookmarks(input_pdf, password=password):
+    for level, title, page in _list_bookmarks_from_reader(reader):
         if level == 0 and page and page not in seen_pages:
             tops.append((title, page))
             seen_pages.add(page)
