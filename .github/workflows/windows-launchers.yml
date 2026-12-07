@@ -1,0 +1,32 @@
+name: Windows source launchers
+
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/windows-launchers.yml"
+      - "Install_Requirements.bat"
+      - "Run_PDF_Workbench.bat"
+      - "run.py"
+      - "pyproject.toml"
+      - "src/pdfworkbench/**"
+      - "tests/windows_launcher_smoke.py"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows-source-launchers:
+    runs-on: windows-2025
+    timeout-minutes: 9
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Cold user-site install and interactive source smoke
+        shell: pwsh
+        timeout-minutes: 6
+        run: python -I tests/windows_launcher_smoke.py
