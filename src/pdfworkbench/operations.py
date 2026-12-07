@@ -3,6 +3,7 @@ insert, interleave, n-up, crop, scale, optimize, extract-images."""
 from __future__ import annotations
 
 import copy
+import os
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
@@ -13,7 +14,14 @@ from .errors import WorkbenchError
 from .imaging import ImageOptions, add_image_pages, count_image_frames
 from .pagespec import parse_page_spec
 from .pdfio import clone_writer, get_pdf_reader, write_pdf
-from .utils import IMAGE_EXTS, PDF_EXTS, normalize_rotation, resolve_page_size, safe_pdf
+from .utils import (
+    IMAGE_EXTS,
+    PDF_EXTS,
+    normalize_rotation,
+    numbered_output_paths,
+    resolve_page_size,
+    safe_pdf,
+)
 
 
 def add_pdf_page(writer: PdfWriter, reader: PdfReader, page_num: int, rotation: int = 0) -> None:
@@ -485,7 +493,30 @@ def split_pdf_by_size(input_pdf: Path, output_folder: Path, max_mb: float,
 
 def extract_images(input_pdf: Path, output_folder: Path, spec: str = "all",
                    password: Optional[str] = None) -> List[Path]:
-    """Save every embedded image from the selected pages as a file."""
+    """Save embedded images in page order, numbering already occupied names."""
+    def write_image(path: Path, data: bytes) -> Path:
+        for candidate in numbered_output_paths(path):
+            try:
+                stream = candidate.open("xb")
+            except FileExistsError:
+                continue
+            owned = None
+            try:
+                with stream:
+                    owned = os.fstat(stream.fileno())
+                    stream.write(data)
+            except BaseException:
+                # An interrupted export must not leave a partial image or
+                # remove a different file now occupying the reserved name.
+                try:
+                    if owned is not None and os.path.samestat(owned, candidate.lstat()):
+                        candidate.unlink()
+                except OSError:
+                    pass
+                raise
+            return candidate
+        raise WorkbenchError(f"Could not find an unused output name for {path}")
+
     reader = get_pdf_reader(input_pdf, ask_password=True, password=password)
     pages = parse_page_spec(spec, len(reader.pages))
     output_folder.mkdir(parents=True, exist_ok=True)
@@ -499,10 +530,13 @@ def extract_images(input_pdf: Path, output_folder: Path, spec: str = "all",
             suffix = Path(img.name).suffix or ".png"
             out = output_folder / f"{input_pdf.stem}_p{p:03d}_img{i:02d}{suffix}"
             try:
-                out.write_bytes(img.data)
-                outputs.append(out)
+                data = img.data
             except Exception:
                 continue
+            try:
+                outputs.append(write_image(out, data))
+            except OSError as exc:
+                raise WorkbenchError(f"Could not save embedded image {out}: {exc}") from exc
     if not outputs:
         raise WorkbenchError("No extractable embedded images found on the selected pages.")
     return outputs
