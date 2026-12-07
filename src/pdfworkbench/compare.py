@@ -68,10 +68,10 @@ def render_visual_diffs(first: Path, second: Path, output_folder: Path,
                         password: Optional[str] = None) -> List[Path]:
     """Render the given pages of both PDFs and write difference images:
     unchanged areas dimmed, changed pixels highlighted in red.
-    Requires the optional pypdfium2 package."""
+    Occupied output names are numbered. Requires the optional pypdfium2 package."""
     from PIL import Image, ImageChops
 
-    from .render import _pdfium
+    from .render import _pdfium, _save_image
     pdfium = _pdfium()
     if not pages:
         return []
@@ -94,8 +94,7 @@ def render_visual_diffs(first: Path, second: Path, output_folder: Path,
             red = Image.new("RGB", img_a.size, (220, 30, 30))
             base.paste(red, mask=mask)
             out = output_folder / f"diff_page{p:03d}.png"
-            base.save(out)
-            outputs.append(out)
+            outputs.append(_save_image(base, out, "PNG", overwrite=False))
     finally:
         for doc in (doc_a, doc_b):
             try:
