@@ -56,6 +56,7 @@ pdf-workbench split big.pdf --max-mb 10 -O email_parts/
 pdf-workbench split book.pdf --by-bookmarks -O chapters/
 pdf-workbench interleave fronts.pdf backs.pdf --reverse-second -o duplex.pdf
 pdf-workbench remove-blanks scanned.pdf -o clean.pdf
+pdf-workbench pdf-to-images scanned.pdf -O pages/
 pdf-workbench nup slides.pdf -n 4 -o handout.pdf
 pdf-workbench watermark in.pdf --text "DRAFT {date}" -o draft.pdf
 pdf-workbench pagenum in.pdf --template "Page {n} of {total}" -o numbered.pdf
@@ -74,6 +75,9 @@ Run `pdf-workbench COMMAND --help` for every option of a command.
 `compare` exits 0 when documents match and 1 when they differ, so it
 works in scripts and CI. `info`, `bookmarks`, `attachments`, `forms`,
 and `compare` accept `--json` for machine-readable output.
+
+`pdf-to-images` numbers each occupied page image name separately. Pass
+`--overwrite` to replace the original page image names instead.
 
 ## Configuration
 

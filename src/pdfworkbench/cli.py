@@ -610,7 +610,8 @@ def cmd_pdf_to_images(args) -> int:
     pdf = Path(args.pdf).expanduser().resolve()
     folder = Path(args.output_folder).expanduser() if args.output_folder \
         else pdf.parent / f"{pdf.stem}_images"
-    outs = pdf_to_images(pdf, folder, args.dpi, args.format, args.pages, args.password)
+    outs = pdf_to_images(pdf, folder, args.dpi, args.format, args.pages, args.password,
+                         overwrite=args.overwrite)
     print(f"Created {len(outs)} image(s):")
     return _print_list(outs)
 
@@ -984,6 +985,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--dpi", type=float, default=150.0)
     p.add_argument("--format", choices=["png", "jpg"], default="png")
     p.add_argument("-O", "--output-folder", metavar="FOLDER")
+    p.add_argument("--overwrite", action="store_true",
+                   help="Overwrite existing page images instead of auto-numbering _2, _3, ...")
     _add_pages(p, default="all")
     _add_password(p)
 

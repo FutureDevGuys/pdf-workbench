@@ -2,11 +2,13 @@
 pypdfium2 package - everything else in PDF Workbench works without it."""
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from typing import List, Optional
 
 from .errors import WorkbenchError
 from .pagespec import parse_page_spec
+from .utils import numbered_output_paths
 
 RENDER_FORMATS = {"png", "jpg", "jpeg"}
 
@@ -72,13 +74,39 @@ def find_blank_pages(input_pdf: Path, threshold: float = 0.995,
     return blanks
 
 
+def _save_image(image, output: Path, image_format: str, overwrite: bool) -> Path:
+    if overwrite:
+        image.save(output, format=image_format)
+        return output
+    for candidate in numbered_output_paths(output):
+        try:
+            stream = candidate.open("xb")
+        except FileExistsError:
+            continue
+        owned = None
+        try:
+            with stream:
+                owned = os.fstat(stream.fileno())
+                image.save(stream, format=image_format)
+        except BaseException:
+            try:
+                if owned is not None and os.path.samestat(owned, candidate.lstat()):
+                    candidate.unlink()
+            except OSError:
+                pass
+            raise
+        return candidate
+    raise WorkbenchError(f"Could not find an unused output name for {output}")
+
+
 def pdf_to_images(input_pdf: Path, output_folder: Path, dpi: float = 150.0,
-                  fmt: str = "png", spec: str = "all",
-                  password: Optional[str] = None) -> List[Path]:
-    """Render the selected pages to image files at the given DPI."""
+                  fmt: str = "png", spec: str = "all", password: Optional[str] = None,
+                  *, overwrite: bool = False) -> List[Path]:
+    """Render selected pages, numbering each occupied output unless overwrite is requested."""
     fmt = fmt.strip().lower().lstrip(".")
     if fmt not in RENDER_FORMATS:
         raise WorkbenchError("Image format must be png or jpg.")
+    image_format = "JPEG" if fmt in {"jpg", "jpeg"} else "PNG"
     if not 18 <= dpi <= 1200:
         raise WorkbenchError("DPI must be between 18 and 1200.")
     pdfium = _pdfium()
@@ -97,11 +125,10 @@ def pdf_to_images(input_pdf: Path, output_folder: Path, dpi: float = 150.0,
             page = doc[p - 1]
             bitmap = page.render(scale=dpi / 72.0)
             pil = bitmap.to_pil()
-            if fmt in {"jpg", "jpeg"}:
+            if image_format == "JPEG":
                 pil = pil.convert("RGB")
             out = output_folder / f"{input_pdf.stem}_page{p:03d}.{fmt}"
-            pil.save(out)
-            outputs.append(out)
+            outputs.append(_save_image(pil, out, image_format, overwrite))
         return outputs
     finally:
         try:

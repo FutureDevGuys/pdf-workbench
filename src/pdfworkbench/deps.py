@@ -10,14 +10,15 @@ import importlib
 import importlib.util
 import subprocess
 import sys
-from typing import Dict, List
+from typing import Dict, Iterable, List
 
 from .errors import WorkbenchError
 
 REQUIRED: Dict[str, str] = {
     "pypdf": "pypdf[crypto]>=4.0",
     "PIL": "Pillow>=10.0",
-    "reportlab": "reportlab>=4.0",
+    # Keep the source recovery path aligned with the wheel's Python 3.9 marker.
+    "reportlab": "reportlab>=4.0,<5" if sys.version_info < (3, 10) else "reportlab>=4.0",
 }
 # module name -> (pip spec, what it unlocks)
 OPTIONAL: Dict[str, tuple] = {
@@ -42,6 +43,11 @@ def missing_optional() -> List[str]:
     return [m for m in OPTIONAL if not _installed(m)]
 
 
+def _specs_for_shell(specs: Iterable[str]) -> str:
+    # These static requirements may contain shell redirection operators.
+    return " ".join(f'"{spec}"' for spec in specs)
+
+
 def status_text() -> str:
     lines = ["PDF Workbench requirements", "=" * 26]
     for module in REQUIRED:
@@ -53,7 +59,7 @@ def status_text() -> str:
     lines.append(f"Python: {sys.executable}")
     missing = missing_required()
     if missing:
-        specs = " ".join(REQUIRED[m] for m in missing)
+        specs = _specs_for_shell(REQUIRED[m] for m in missing)
         lines.append("")
         lines.append("Install missing packages with:")
         lines.append(f'    {sys.executable} -m pip install --user {specs}')
@@ -78,8 +84,8 @@ def install(missing_only: bool = True, upgrade: bool = False,
         cmd.append("--user")
     if upgrade:
         cmd.append("--upgrade")
+    print("Running:\n    " + " ".join(cmd) + " " + _specs_for_shell(specs))
     cmd.extend(specs)
-    print("Running:\n    " + " ".join(cmd))
     try:
         subprocess.check_call(cmd)
     except subprocess.CalledProcessError as exc:
@@ -103,4 +109,4 @@ def ensure_required() -> None:
             f"Run 'pdf-workbench deps --install', choose the requirements "
             f"option in the menu, or run:\n"
             f"    {sys.executable} -m pip install --user "
-            + " ".join(REQUIRED[m] for m in missing))
+            + _specs_for_shell(REQUIRED[m] for m in missing))
