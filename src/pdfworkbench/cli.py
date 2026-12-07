@@ -308,7 +308,7 @@ def _maybe_cover(args, files):
     return [cover] + list(files), Path(td)
 
 
-def _maybe_toc(args, files, tempdir):
+def _maybe_toc(args, files, tempdir, pw_cache):
     """Build a table-of-contents PDF for --toc and prepend it.
 
     Page numbers must reference the final document, so the TOC's own page
@@ -319,9 +319,9 @@ def _maybe_toc(args, files, tempdir):
 
     from .cover import create_toc_pdf, toc_page_count
     from .pdfio import count_source_pages
-    prepended = [f for f in files if "pdf_workbench_cover_" in str(f.parent.name)]
-    content = [f for f in files if f not in prepended]
-    pw_cache = {}
+    # _maybe_cover prepends exactly one cover when it returns a tempdir.
+    prepended = files[:1] if tempdir is not None else []
+    content = files[len(prepended):]
     counts = [count_source_pages(f, pw_cache, ask_password=True) for f in content]
     prepend_pages = sum(count_source_pages(f) for f in prepended)
     offset = toc_page_count(len(content)) + prepend_pages
@@ -348,11 +348,12 @@ def cmd_combine(args) -> int:
         raise WorkbenchError(f"No supported files found in {folder}")
     out = _out_pdf(args, folder / f"{folder.name}_combined.pdf")
     files, tempdir = _maybe_cover(args, files)
+    pw_cache = {}  # Shared by TOC counting and assembly, only for this job.
     try:
-        files, tempdir = _maybe_toc(args, files, tempdir)
+        files, tempdir = _maybe_toc(args, files, tempdir, pw_cache)
         output, audit = combine_files(files, out, _image_options(args),
                                       bookmarks=not args.no_bookmarks,
-                                      audit=not args.no_audit)
+                                      audit=not args.no_audit, password_cache=pw_cache)
     finally:
         if tempdir:
             shutil.rmtree(tempdir, ignore_errors=True)
