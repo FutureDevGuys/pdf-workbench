@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import importlib
 import importlib.util
+import os
+import site
 import subprocess
 import sys
 from typing import Dict, Iterable, List
@@ -66,6 +68,20 @@ def status_text() -> str:
     return "\n".join(lines)
 
 
+def _activate_user_site() -> None:
+    # Python skips a user site that does not exist at interpreter startup.
+    if site.ENABLE_USER_SITE is not True:
+        return
+    user_site = site.getusersitepackages()
+    if not user_site or not os.path.isdir(user_site):
+        return
+    normalized = os.path.normcase(os.path.abspath(user_site))
+    for path in sys.path:
+        if isinstance(path, str) and os.path.normcase(os.path.abspath(path)) == normalized:
+            return  # Don't process .pth files again for an active directory.
+    site.addsitedir(user_site)
+
+
 def install(missing_only: bool = True, upgrade: bool = False,
             user_install: bool = True, include_optional: bool = False) -> None:
     """Run pip to install requirements. Raises WorkbenchError on failure."""
@@ -92,6 +108,8 @@ def install(missing_only: bool = True, upgrade: bool = False,
         raise WorkbenchError(
             "pip install failed. Try the command above manually, or ask IT "
             "to install: " + ", ".join(specs)) from exc
+    if user_install:
+        _activate_user_site()
     importlib.invalidate_caches()
     remaining = missing_required()
     if remaining:
