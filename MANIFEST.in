@@ -1,0 +1,3 @@
+# Keep the source archive's pytest suite runnable without a Git checkout.
+include run.py
+include tests/conftest.py tests/helpers.py
