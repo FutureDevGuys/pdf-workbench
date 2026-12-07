@@ -34,6 +34,9 @@ GENERATED_SUFFIXES = (
     "_bookmarked", "_attached", "_repaired", "_no_blanks", "_searchable",
 )
 
+# Shared by the output-name generator and the PDF discovery filter.
+_OUTPUT_COPY_NUMBERS = range(2, 10_000)
+
 
 def clean_path_text(value: str) -> str:
     """Strip whitespace and surrounding quotes from a pasted path."""
@@ -52,7 +55,13 @@ def is_supported_file(path: Path) -> bool:
 
 def looks_like_generated_output(path: Path) -> bool:
     stem = path.stem.casefold()
-    if any(stem.endswith(s) for s in GENERATED_SUFFIXES):
+    if path.suffix.lower() in PDF_EXTS:
+        base, _, copy_suffix = stem.rpartition("_")
+        if len(copy_suffix) <= len(str(_OUTPUT_COPY_NUMBERS[-1])) and copy_suffix.isdecimal():
+            number = int(copy_suffix)
+            if number in _OUTPUT_COPY_NUMBERS and copy_suffix == str(number):
+                stem = base
+    if stem.endswith(GENERATED_SUFFIXES):
         return True
     if re.search(r"_part\d{2,}$", stem):
         return True
@@ -73,7 +82,7 @@ def discover_supported_files(folder: Path, recursive: bool = False,
 def numbered_output_paths(path: Path) -> Iterator[Path]:
     """Yield the normal output name, then its _2, _3, ... alternatives."""
     yield path
-    for i in range(2, 10000):
+    for i in _OUTPUT_COPY_NUMBERS:
         yield path.with_name(f"{path.stem}_{i}{path.suffix}")
 
 
