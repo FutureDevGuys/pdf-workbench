@@ -56,7 +56,7 @@ import re
 import subprocess
 import sys
 
-from pypdf import PdfReader
+from pypdf import PdfReader, PdfWriter
 from reportlab.pdfgen.canvas import Canvas
 
 packet = Path("Size limit packet.pdf")
@@ -108,8 +108,52 @@ for part in parts:
     with part.open("rb") as source:
         seen.extend(int(page.mediabox.width) for page in PdfReader(source).pages)
 assert seen == widths, seen
+
+# The chosen output directory holds the source under the *second* generated
+# chapter's name. Reject before either clobbering chapter one or the source.
+chapter_dir = Path("chapter collision")
+chapter_dir.mkdir()
+source = chapter_dir / "02_Beta.pdf"
+prior = chapter_dir / "01_Alpha.pdf"
+prior.write_bytes(sentinel)
+writer = PdfWriter()
+for width in (401, 402, 403):
+    writer.add_blank_page(width=width, height=500)
+writer.add_outline_item("Alpha", 0)
+writer.add_outline_item("Beta", 2)
+with source.open("wb") as stream:
+    writer.write(stream)
+original = source.read_bytes()
+
+def split_chapters(output):
+    return subprocess.run(
+        [sys.argv[1], "split", str(source), "--by-bookmarks", "-O", str(output), "--overwrite"],
+        capture_output=True, text=True, errors="replace", timeout=30,
+    )
+
+result = split_chapters(chapter_dir)
+assert result.returncode != 0, "Split reported success despite the source collision"
+assert re.search(r"source|input", result.stderr, re.I), result.stderr
+assert "Traceback" not in result.stderr, result.stderr
+assert source.read_bytes() == original, "Split replaced the source PDF"
+assert prior.read_bytes() == sentinel, "Split overwrote an earlier part before rejecting the source"
+assert set(chapter_dir.iterdir()) == {source, prior}
+
+# Identical generated names one directory away are unrelated outputs and can
+# still be overwritten. Read back both chapter contents from the installed CLI.
+other = Path("other chapter outputs")
+other.mkdir()
+for name in (source.name, prior.name):
+    (other / name).write_bytes(sentinel)
+result = split_chapters(other)
+assert result.returncode == 0, result.stderr
+assert {p.name for p in other.iterdir()} == {prior.name, source.name}
+for name, expected in ((prior.name, [401, 402]), (source.name, [403])):
+    with (other / name).open("rb") as stream:
+        assert [int(p.mediabox.width) for p in PdfReader(stream).pages] == expected
+assert source.read_bytes() == original
 '@ | & $venvPython -I - $console
-    Write-Host 'Native console smoke passed: cover, bounded split, and safe size-limit failure.'
+    Write-Host 'Native console smoke passed: cover, bounded split, and safe split overwrite.'
 } finally {
     Pop-Location
 }
