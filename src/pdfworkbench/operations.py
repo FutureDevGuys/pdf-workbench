@@ -3,7 +3,10 @@ insert, interleave, n-up, crop, scale, optimize, extract-images."""
 from __future__ import annotations
 
 import copy
+import math
 import os
+import shutil
+import tempfile
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
@@ -13,7 +16,7 @@ from .audit import AuditRow, write_audit_csv
 from .errors import WorkbenchError
 from .imaging import ImageOptions, add_image_pages, count_image_frames
 from .pagespec import parse_page_spec
-from .pdfio import clone_writer, get_pdf_reader, write_pdf
+from .pdfio import atomic_pdf_output, clone_writer, get_pdf_reader, write_pdf
 from .utils import (
     IMAGE_EXTS,
     PDF_EXTS,
@@ -437,58 +440,84 @@ def split_pdf_by_bookmarks(input_pdf: Path, output_folder: Path,
     return outputs
 
 
+class _ByteCounter:
+    """Count a pypdf writer's bytes without buffering page data in RAM."""
+
+    def __init__(self) -> None:
+        self.size = 0
+
+    def write(self, data: bytes) -> int:
+        self.size += len(data)
+        return len(data)
+
+    def tell(self) -> int:
+        return self.size
+
+    def flush(self) -> None:
+        pass
+
+
 def split_pdf_by_size(input_pdf: Path, output_folder: Path, max_mb: float,
                       overwrite: bool = False,
                       password: Optional[str] = None) -> List[Path]:
-    """Split into parts that each stay under ``max_mb`` megabytes - for
-    email attachment limits and upload caps.
-
-    Sizing uses each page's standalone serialized size, which counts
-    shared resources once per page. That over-estimates, so real parts
-    land safely *under* the limit (occasionally producing one part more
-    than strictly necessary)."""
-    import io
-    if max_mb <= 0:
-        raise WorkbenchError("--max-mb must be positive.")
-    limit = max_mb * 1024 * 1024
+    """Split at page boundaries; every published file is at most ``max_mb`` MiB."""
+    if not math.isfinite(max_mb) or max_mb <= 0:
+        raise WorkbenchError("--max-mb must be positive and finite.")
+    numerator, denominator = max_mb.as_integer_ratio()
+    limit = numerator * 1048576 // denominator
+    if not limit:
+        raise WorkbenchError("--max-mb must allow at least one byte.")
     reader = get_pdf_reader(input_pdf, ask_password=True, password=password)
     total = len(reader.pages)
 
-    def page_size_alone(p: int) -> int:
-        probe = PdfWriter()
-        add_pdf_page(probe, reader, p)
-        buf = io.BytesIO()
-        probe.write(buf)
-        return buf.tell()
-
-    groups: List[List[int]] = []
-    current: List[int] = []
-    current_size = 0
-    for p in range(1, total + 1):
-        size = page_size_alone(p)
-        if size > limit and not current:
-            groups.append([p])  # single oversized page gets its own part
-            continue
-        if current and current_size + size > limit:
-            groups.append(current)
-            current, current_size = [], 0
-        if size > limit:
-            groups.append([p])
-            continue
-        current.append(p)
-        current_size += size
-    if current:
-        groups.append(current)
-    output_folder.mkdir(parents=True, exist_ok=True)
-    outputs: List[Path] = []
-    for i, pages in enumerate(groups, 1):
+    def writer_for(pages: range) -> PdfWriter:
         writer = PdfWriter()
-        for p in pages:
-            add_pdf_page(writer, reader, p)
-        out = safe_pdf(output_folder / f"{input_pdf.stem}_part{i:02d}.pdf", overwrite)
-        write_pdf(writer, out)
-        outputs.append(out)
-    return outputs
+        for page in pages:
+            add_pdf_page(writer, reader, page)
+        return writer
+
+    with tempfile.TemporaryDirectory(prefix="pdfworkbench-split-") as scratch:
+        parts: List[Path] = []
+
+        def prepare(pages: range) -> None:
+            part = Path(scratch) / f"{len(parts) + 1}.pdf"
+            write_pdf(writer_for(pages), part)
+            size = part.stat().st_size
+            if size <= limit:
+                parts.append(part)
+                return
+            if len(pages) == 1:
+                raise WorkbenchError(
+                    f"Page {pages.start} needs {size:,} bytes as a standalone PDF; "
+                    f"the limit is {limit:,} bytes. Increase the limit or shrink the page. "
+                    "No split PDFs were written.")
+            part.unlink()
+            middle = len(pages) // 2
+            prepare(pages[:middle])
+            prepare(pages[middle:])
+
+        # Standalone sizes are cheap estimates for grouping, not the size contract.
+        start, estimated = 1, 0
+        for page in range(1, total + 1):
+            counter = _ByteCounter()
+            writer_for(range(page, page + 1)).write(counter)
+            if start < page and estimated + counter.size > limit:
+                prepare(range(start, page))
+                start, estimated = page, 0
+            estimated += counter.size
+        if start <= total:
+            prepare(range(start, total + 1))
+
+        # Publish the very same metadata-stamped bytes that passed preflight.
+        # A late indivisible page therefore never creates or overwrites any part.
+        output_folder.mkdir(parents=True, exist_ok=True)
+        outputs: List[Path] = []
+        for i, part in enumerate(parts, 1):
+            out = safe_pdf(output_folder / f"{input_pdf.stem}_part{i:02d}.pdf", overwrite)
+            with part.open("rb") as source, atomic_pdf_output(out) as dest:
+                shutil.copyfileobj(source, dest)
+            outputs.append(out)
+        return outputs
 
 
 def extract_images(input_pdf: Path, output_folder: Path, spec: str = "all",

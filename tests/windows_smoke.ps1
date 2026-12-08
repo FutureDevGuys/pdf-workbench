@@ -48,7 +48,68 @@ try {
     if ($info.pages -ne 1) {
         throw "Expected a one-page PDF cover, found $($info.pages) pages."
     }
-    Write-Host 'Native console smoke passed: generated and inspected a one-page PDF.'
+    # Capture expected CLI errors in the child so unexpected native failures
+    # still terminate this PowerShell script. Run outside the checkout.
+    @'
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+from pypdf import PdfReader
+from reportlab.pdfgen.canvas import Canvas
+
+packet = Path("Size limit packet.pdf")
+canvas = Canvas(str(packet), pageCompression=0, invariant=1)
+widths = [201, 202, 203]
+for width, length in zip(widths, [5500, 5500, 12000]):
+    canvas.setPageSize((width, 300))
+    canvas.drawString(10, 10, "x" * length)
+    canvas.showPage()
+canvas.save()
+
+def split(destination, cap_bytes, *options):
+    return subprocess.run(
+        [sys.argv[1], "split", str(packet), "--max-mb", str(cap_bytes / 1048576),
+         "-O", str(destination), *options],
+        capture_output=True, text=True, errors="replace", timeout=30,
+    )
+
+# At 8 KiB the first two pages each fit but not together; page three cannot
+# fit even alone. This catches writers that publish early parts before failing.
+sentinel = b"keep the existing split output"
+for overwrite in (False, True):
+    dest = Path("existing parts" if overwrite else "new parts")
+    protected = dest / f"{packet.stem}_part01.pdf"
+    if overwrite:
+        dest.mkdir()
+        protected.write_bytes(sentinel)
+    result = split(dest, 8192, *(["--overwrite"] if overwrite else []))
+    assert result.returncode != 0, f"Impossible split reported success: {result.stdout}"
+    assert re.search(r"\bpage\s+3\b", result.stderr, re.I), result.stderr
+    assert re.search(r"limit|exceed|size|fit|bytes", result.stderr, re.I), result.stderr
+    assert "Traceback" not in result.stderr, result.stderr
+    contents = list(dest.iterdir()) if dest.exists() else []
+    assert contents == ([protected] if overwrite else []), contents
+    if overwrite:
+        assert protected.read_bytes() == sentinel, "Existing part was overwritten"
+
+# A larger limit must succeed, returning every page in order and no part
+# over the requested number of actual bytes on disk.
+dest = Path("valid parts")
+cap = 16384
+result = split(dest, cap)
+assert result.returncode == 0, result.stderr
+parts = sorted(dest.glob("*.pdf"))
+assert len(parts) >= 2, parts
+seen = []
+for part in parts:
+    assert 0 < part.stat().st_size <= cap, (part, part.stat().st_size, cap)
+    with part.open("rb") as source:
+        seen.extend(int(page.mediabox.width) for page in PdfReader(source).pages)
+assert seen == widths, seen
+'@ | & $venvPython -I - $console
+    Write-Host 'Native console smoke passed: cover, bounded split, and safe size-limit failure.'
 } finally {
     Pop-Location
 }

@@ -3,11 +3,14 @@ blank removal, OCR wrapper, batch, placeholders, JSON output, config."""
 import json
 import os
 import stat
+from hashlib import shake_256
 
 import pytest
 from conftest import ASSET_PAGE_COUNT, make_pdf
 from helpers import npages, page_text
+from PIL import Image
 from pypdf import PdfReader
+from reportlab.lib.utils import ImageReader
 from reportlab.pdfgen import canvas as rl_canvas
 
 from pdfworkbench.cli import main
@@ -84,8 +87,6 @@ def test_split_by_bookmarks_requires_bookmarks(invoice_pdf, tmp_path):
 def test_split_by_size(tmp_path):
     import os as _os
 
-    from PIL import Image
-
     from pdfworkbench.imaging import images_to_pdfs
     from pdfworkbench.operations import merge_files, split_pdf_by_size
     # three ~incompressible one-page PDFs of ~100-200 KB each
@@ -101,13 +102,89 @@ def test_split_by_size(tmp_path):
     assert len(outs) >= 2
     assert sum(npages(p) for p in outs) == 3
     for p in outs:
-        assert p.stat().st_size <= limit_mb * 1024 * 1024 * 1.05
+        assert p.stat().st_size <= limit_mb * 1024 * 1024
 
 
 def test_split_by_size_validation(invoice_pdf, tmp_path):
     from pdfworkbench.operations import split_pdf_by_size
     with pytest.raises(WorkbenchError):
         split_pdf_by_size(invoice_pdf, tmp_path / "x", max_mb=0)
+
+
+@pytest.fixture()
+def size_limited_packet(tmp_path):
+    """Two text pages around a larger image page, all with text markers."""
+    source = tmp_path / "packet.pdf"
+    canvas = rl_canvas.Canvas(str(source), invariant=1)
+    side = 200
+    image = Image.frombytes("RGB", (side, side),
+                            shake_256(b"synthetic scan page").digest(side * side * 3))
+    for page in range(1, 4):
+        canvas.drawString(72, 700, f"MARKER {page}")
+        if page == 2:
+            canvas.drawImage(ImageReader(image), 72, 120)
+        canvas.showPage()
+    canvas.save()
+    standalone = tmp_path / "page-two.pdf"
+    assert run("extract", source, "-p", "2", "--no-audit", "-o", standalone) == 0
+    return source, standalone.stat().st_size
+
+
+@pytest.mark.parametrize("existing, overwrite", [(False, False), (True, False), (True, True)])
+def test_split_size_late_oversize_preserves_destination(
+        size_limited_packet, tmp_path, capsys, existing, overwrite):
+    source, size = size_limited_packet
+    cap_bytes = 64 * 1024
+    assert size > cap_bytes
+    out = tmp_path / "parts"
+    sentinel = out / "packet_part01.pdf"
+    if existing:
+        out.mkdir()
+        sentinel.write_bytes(b"previous result")
+    capsys.readouterr()
+    flags = ["--overwrite"] if overwrite else []
+    assert run("split", source, "--max-mb", cap_bytes / 1048576, "-O", out, *flags) == 1
+    result = capsys.readouterr()
+    assert "Page 2" in result.err
+    assert f"{size:,}" in result.err and f"{cap_bytes:,}" in result.err
+    assert "Created" not in result.out
+    if existing:
+        assert list(out.iterdir()) == [sentinel]
+        assert sentinel.read_bytes() == b"previous result"
+    else:
+        assert not out.exists()
+
+
+def test_split_size_checks_real_pdf_bytes_at_boundary(size_limited_packet, tmp_path, capsys):
+    source, size = size_limited_packet
+    rejected = tmp_path / "one-byte-short"
+    assert run("split", source, "--max-mb", (size - 1) / 1048576, "-O", rejected) == 1
+    assert not rejected.exists()
+    assert f"{size:,}" in capsys.readouterr().err
+
+    exact = tmp_path / "exact"
+    assert run("split", source, "--max-mb", size / 1048576, "-O", exact) == 0
+    parts = sorted(exact.glob("*.pdf"))
+    assert max(part.stat().st_size for part in parts) == size
+    markers = [page.extract_text().strip() for part in parts for page in PdfReader(part).pages]
+    assert markers == ["MARKER 1", "MARKER 2", "MARKER 3"]
+
+
+@pytest.mark.parametrize("invalid", ["nan", "inf", "-inf", "0", "-1"])
+def test_split_size_rejects_nonfinite_limit(invoice_pdf, tmp_path, capsys, invalid):
+    out = tmp_path / "parts"
+    assert run("split", invoice_pdf, f"--max-mb={invalid}", "-O", out) == 1
+    assert "positive and finite" in capsys.readouterr().err
+    assert not out.exists()
+
+
+def test_split_size_handles_extreme_finite_limits(invoice_pdf, tmp_path, capsys):
+    out = tmp_path / "parts"
+    assert run("split", invoice_pdf, "--max-mb", "1e-15", "-O", out) == 1
+    assert "at least one byte" in capsys.readouterr().err
+    assert not out.exists()
+    assert run("split", invoice_pdf, "--max-mb", "1e308", "-O", out) == 0
+    assert len(list(out.glob("*.pdf"))) == 1
 
 
 def test_split_cli_rejects_conflicting_modes(invoice_pdf, tmp_path, capsys):

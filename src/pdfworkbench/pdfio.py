@@ -6,8 +6,9 @@ import getpass
 import os
 import stat
 import tempfile
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Dict, Optional
+from typing import BinaryIO, Dict, Iterator, Optional
 
 from pypdf import PdfReader, PdfWriter
 
@@ -87,11 +88,19 @@ def write_pdf(writer: PdfWriter, output: Path) -> Path:
     """Write a PdfWriter to disk with standard metadata stamped in."""
     if len(writer.pages) == 0:
         raise WorkbenchError("No pages were added. Output PDF was not created.")
-    output.parent.mkdir(parents=True, exist_ok=True)
     writer.add_metadata({
         "/Producer": PRODUCER,
         "/CreationDate": dt.datetime.now().strftime("D:%Y%m%d%H%M%S"),
     })
+    with atomic_pdf_output(output) as stream:
+        writer.write(stream)
+    return output
+
+
+@contextmanager
+def atomic_pdf_output(output: Path) -> Iterator[BinaryIO]:
+    """Publish completed bytes without exposing an interrupted write or close."""
+    output.parent.mkdir(parents=True, exist_ok=True)
     # Resolve the final symlink, just as opening the output for writing would.
     target = output.resolve()
     try:
@@ -111,7 +120,7 @@ def write_pdf(writer: PdfWriter, output: Path) -> Path:
     with tempfile.TemporaryDirectory(prefix=".pdfworkbench-", dir=target.parent) as folder:
         staged = Path(folder) / "result.pdf"
         with staged.open("wb") as fh:
-            writer.write(fh)
+            yield fh
         if previous is not None:
             if os.name == "posix":
                 created = staged.stat()
@@ -123,7 +132,6 @@ def write_pdf(writer: PdfWriter, output: Path) -> Path:
                     raise WorkbenchError("Cannot preserve a custom access ACL; choose a new output name.")
             staged.chmod(previous.st_mode & 0o777)
         staged.replace(target)
-    return output
 
 
 def clone_writer(reader: PdfReader) -> PdfWriter:
