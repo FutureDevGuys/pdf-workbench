@@ -8,7 +8,7 @@ import os
 import shutil
 import tempfile
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
 
 from pypdf import PdfReader, PdfWriter, Transformation
 
@@ -163,6 +163,33 @@ def rotate_pages(input_pdf: Path, output: Path, spec: str, degrees: int,
     return output, audit_path
 
 
+def _numbered_part_names(input_pdf: Path, count: int) -> Iterator[str]:
+    for i in range(1, count + 1):
+        yield f"{input_pdf.stem}_part{i:02d}.pdf"
+
+
+def _split_outputs(input_pdf: Path, folder: Path, names: Iterable[str],
+                   overwrite: bool) -> Iterator[Path]:
+    """Protect the source before publishing any part, including a late alias."""
+    if overwrite:
+        names = list(names)
+        source = input_pdf.stat()
+        for name in names:
+            dest = folder / name
+            try:
+                existing = dest.stat()
+            except FileNotFoundError:
+                continue
+            # Match filesystem identity, including symlinks and case-insensitive aliases.
+            if os.path.samestat(source, existing):
+                raise WorkbenchError(f"Split output {dest} would overwrite the input PDF. "
+                                     "Choose a different output folder or omit --overwrite. "
+                                     "No split PDFs were written.")
+    # Without --overwrite, choose the next free name at the time each part is written.
+    for name in names:
+        yield safe_pdf(folder / name, overwrite)
+
+
 def split_pdf(input_pdf: Path, output_folder: Path, groups: Optional[str] = None,
               every: Optional[int] = None, overwrite: bool = False,
               password: Optional[str] = None) -> List[Path]:
@@ -181,11 +208,11 @@ def split_pdf(input_pdf: Path, output_folder: Path, groups: Optional[str] = None
     else:
         page_groups = [[p] for p in range(1, total + 1)]
     outputs: List[Path] = []
-    for i, pages in enumerate(page_groups, 1):
+    names = _numbered_part_names(input_pdf, len(page_groups))
+    for pages, out in zip(page_groups, _split_outputs(input_pdf, output_folder, names, overwrite)):
         writer = PdfWriter()
         for p in pages:
             add_pdf_page(writer, reader, p)
-        out = safe_pdf(output_folder / f"{input_pdf.stem}_part{i:02d}.pdf", overwrite)
         write_pdf(writer, out)
         outputs.append(out)
     return outputs
@@ -428,13 +455,13 @@ def split_pdf_by_bookmarks(input_pdf: Path, output_folder: Path,
         tops.insert(0, ("front_matter", 1))
     output_folder.mkdir(parents=True, exist_ok=True)
     outputs: List[Path] = []
-    for i, (title, start) in enumerate(tops, 1):
-        end = tops[i][1] - 1 if i < len(tops) else total
+    names = (f"{i:02d}_{_safe_part_name(title, i)}.pdf" for i, (title, _) in enumerate(tops, 1))
+    for i, out in enumerate(_split_outputs(input_pdf, output_folder, names, overwrite)):
+        start = tops[i][1]
+        end = tops[i + 1][1] - 1 if i + 1 < len(tops) else total
         writer = PdfWriter()
         for p in range(start, end + 1):
             add_pdf_page(writer, reader, p)
-        out = safe_pdf(output_folder / f"{i:02d}_{_safe_part_name(title, i)}.pdf",
-                       overwrite)
         write_pdf(writer, out)
         outputs.append(out)
     return outputs
@@ -512,8 +539,8 @@ def split_pdf_by_size(input_pdf: Path, output_folder: Path, max_mb: float,
         # A late indivisible page therefore never creates or overwrites any part.
         output_folder.mkdir(parents=True, exist_ok=True)
         outputs: List[Path] = []
-        for i, part in enumerate(parts, 1):
-            out = safe_pdf(output_folder / f"{input_pdf.stem}_part{i:02d}.pdf", overwrite)
+        names = _numbered_part_names(input_pdf, len(parts))
+        for part, out in zip(parts, _split_outputs(input_pdf, output_folder, names, overwrite)):
             with part.open("rb") as source, atomic_pdf_output(out) as dest:
                 shutil.copyfileobj(source, dest)
             outputs.append(out)

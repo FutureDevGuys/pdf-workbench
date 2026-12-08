@@ -81,6 +81,10 @@ text differences; it does not change the verdict. Two scans can look
 different and still return 0. To compare the words in image-only scans,
 run `pdf-workbench ocr` on each file first and compare the searchable PDFs.
 
+`split --overwrite` replaces existing parts, never the input PDF. If a generated
+part name points to the input, the split stops before writing any parts. Use
+another output folder, or omit `--overwrite` to get numbered copies.
+
 `split --max-mb 10` caps each finished PDF at 10 MiB (10 × 1,048,576 bytes),
 including metadata. Pages stay intact and in order. If a single page cannot fit,
 the command reports its page number and required bytes without creating or
