@@ -81,6 +81,14 @@ text differences; it does not change the verdict. Two scans can look
 different and still return 0. To compare the words in image-only scans,
 run `pdf-workbench ocr` on each file first and compare the searchable PDFs.
 
+`batch` normally numbers occupied output names (`_2`, `_3`, …); it also skips
+broken symlinks and names reserved by missing inputs. With
+`--overwrite`, it can replace old results, but not a selected input or another
+result of the same run. Known name conflicts stop the batch before it writes
+any PDFs. For example, if two folders contain `report.pdf`, omit
+`--overwrite` to keep both results in one `-O` folder, or omit `-O` to write
+each result beside its input.
+
 `split --overwrite` replaces existing parts, never the input PDF. If a generated
 part name points to the input, the split stops before writing any parts. Use
 another output folder, or omit `--overwrite` to get numbered copies.

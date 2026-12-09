@@ -16,7 +16,14 @@ from typing import Optional, Sequence
 from . import TOOL_NAME, __version__, deps
 from .config import load_config
 from .errors import WorkbenchError
-from .utils import PAGE_SIZES, parse_kv_pairs, parse_margins, safe_path, safe_pdf
+from .utils import (
+    PAGE_SIZES,
+    numbered_output_paths,
+    parse_kv_pairs,
+    parse_margins,
+    safe_path,
+    safe_pdf,
+)
 
 PROG = "pdf-workbench"
 
@@ -457,18 +464,68 @@ def cmd_split(args) -> int:
     return _print_list(outs)
 
 
+def _check_batch_overwrite(jobs):
+    """Protect all selected PDFs and all generated outputs before running any job."""
+    def keys(path):
+        # resolve also follows links to not-yet-created destinations. Existing
+        # identity additionally covers hard links and filesystem-specific aliases.
+        resolved = path.resolve()
+        try:
+            existing = resolved.stat()
+        except (FileNotFoundError, NotADirectoryError):
+            return (resolved,)
+        return (resolved, (existing.st_dev, existing.st_ino))
+
+    sources = {key: pdf for pdf, _ in jobs for key in keys(pdf)}
+    outputs = {}
+    absent = set()
+    for pdf, dest in jobs:
+        dest_keys = keys(dest)
+        if len(dest_keys) == 1:
+            absent.add(dest)
+        for key in dest_keys:
+            if key in sources:
+                raise WorkbenchError(f"Batch output {dest} for {pdf} conflicts with input PDF "
+                                     f"{sources[key]}. Choose a different output folder or omit "
+                                     "--overwrite for numbered copies. No batch PDFs were written.")
+            if key in outputs:
+                other_pdf, other_dest = outputs[key]
+                raise WorkbenchError(f"Batch outputs {other_dest} for {other_pdf} and {dest} for "
+                                     f"{pdf} refer to the same destination. Rename an input or "
+                                     "omit --overwrite for numbered copies. No batch PDFs were written.")
+            outputs[key] = (pdf, dest)
+    return absent
+
+
+def _numbered_batch_output(base, sources):
+    for candidate in numbered_output_paths(base):
+        # A broken symlink is an occupied name, and a missing input must not
+        # spring into existence just because it matches an earlier output.
+        if not candidate.is_symlink() and not candidate.exists() and candidate.resolve() not in sources:
+            return candidate
+    raise WorkbenchError(f"Could not find an unused output name for {base}")
+
+
 def cmd_batch(args) -> int:
     deps.ensure_required()
     _adder, runner, suffix = BATCH_OPS[args.batch_op]
     out_folder = Path(args.output_folder).expanduser() if args.output_folder else None
     if out_folder:
         out_folder.mkdir(parents=True, exist_ok=True)
+    pdfs = [Path(raw).expanduser().resolve() for raw in args.pdfs]
+    jobs = [(pdf, (out_folder or pdf.parent) / f"{pdf.stem}{suffix}.pdf") for pdf in pdfs]
+    sources = set(pdfs)
+    absent = _check_batch_overwrite(jobs) if args.overwrite else set()
     failures = []
-    for raw in args.pdfs:
-        pdf = Path(raw).expanduser().resolve()
-        base = (out_folder or pdf.parent) / f"{pdf.stem}{suffix}.pdf"
+    for pdf, base in jobs:
         try:
-            output = runner(pdf, safe_pdf(base, args.overwrite), args)
+            # Two absent names can alias on a case/normalization-insensitive volume
+            # without comparing equal as paths. Never replace the first result.
+            if base in absent and base.exists():
+                raise WorkbenchError(f"Batch output {base} appeared after preflight; it was not "
+                                     "replaced. Omit --overwrite for numbered copies.")
+            dest = base if args.overwrite else _numbered_batch_output(base, sources)
+            output = runner(pdf, dest, args)
             print(f"  ok    {output}")
         except WorkbenchError as exc:
             failures.append((pdf, exc))

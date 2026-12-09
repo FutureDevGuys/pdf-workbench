@@ -152,8 +152,70 @@ for name, expected in ((prior.name, [401, 402]), (source.name, [403])):
     with (other / name).open("rb") as stream:
         assert [int(p.mediabox.width) for p in PdfReader(stream).pages] == expected
 assert source.read_bytes() == original
+
+# Batch overwrite must reject the entire collision before touching any file.
+batch_dir = Path("batch collision tests")
+def make_source(path, width):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    writer = PdfWriter()
+    writer.add_blank_page(width=width, height=500)
+    with path.open("wb") as stream:
+        writer.write(stream)
+    return path
+
+def rotate_batch(*args):
+    return subprocess.run(
+        [sys.argv[1], "batch", "rotate", *map(str, args), "-d", "90"],
+        capture_output=True, text=True, errors="replace", timeout=30,
+    )
+
+def batch_files():
+    return {p: p.read_bytes() for p in batch_dir.rglob("*") if p.is_file()}
+
+def must_reject(*args):
+    before = batch_files()
+    result = rotate_batch(*args, "--overwrite")
+    assert result.returncode == 1, (result.returncode, result.stdout, result.stderr)
+    assert "Traceback" not in result.stderr, result.stderr
+    assert batch_files() == before, "Rejected batch created, removed, or modified files"
+
+def check_rotated(path, width):
+    with path.open("rb") as stream:
+        pages = PdfReader(stream).pages
+        assert len(pages) == 1
+        assert (int(pages[0].mediabox.width), pages[0].rotation) == (width, 90), path
+
+# The second generated destination is itself a selected source.
+prior_src = make_source(batch_dir / "prior.pdf", 510)
+first = make_source(batch_dir / "first.pdf", 511)
+protected_src = make_source(batch_dir / "first_rotated.pdf", 512)
+prior_out = batch_dir / "prior_rotated.pdf"
+prior_out.write_bytes(sentinel)
+must_reject(prior_src, first, protected_src)
+
+# Two distinct sources would generate the same name under one output folder.
+left = make_source(batch_dir / "left" / "item.pdf", 520)
+right = make_source(batch_dir / "right" / "item.pdf", 521)
+common = batch_dir / "common output"
+common.mkdir()
+(common / prior_out.name).write_bytes(sentinel)
+must_reject(prior_src, left, right, "-O", common)
+
+# Legal overwrite still replaces the pre-existing output, never its source.
+prior_bytes = prior_src.read_bytes()
+result = rotate_batch(prior_src, "--overwrite")
+assert result.returncode == 0, result.stderr
+check_rotated(prior_out, 510)
+assert prior_src.read_bytes() == prior_bytes
+# Without overwrite, both same-named inputs must survive in separate outputs.
+result = rotate_batch(left, right, "-O", common)
+assert result.returncode == 0, result.stderr
+assert {p.name for p in common.iterdir()} == {prior_out.name, "item_rotated.pdf", "item_rotated_2.pdf"}
+assert (common / prior_out.name).read_bytes() == sentinel
+check_rotated(common / "item_rotated.pdf", 520)
+check_rotated(common / "item_rotated_2.pdf", 521)
 '@ | & $venvPython -I - $console
-    Write-Host 'Native console smoke passed: cover, bounded split, and safe split overwrite.'
+    Write-Host 'Native console smoke passed: cover, bounded split, safe split overwrite, and safe batch overwrite.'
 } finally {
     Pop-Location
 }
