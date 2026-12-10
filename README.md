@@ -76,7 +76,9 @@ pdf-workbench optimize big.pdf --image-quality 70 -o smaller.pdf
 
 Run `pdf-workbench COMMAND --help` for every option of a command.
 `compare` exits 0 when page counts and extracted text match, or 1 when
-they differ. `--visual` writes overlays for the first 50 paired pages with
+they differ. If text extraction fails on a paired page, it exits 1 with
+the input name and page number on stderr, without reporting a verdict.
+`--visual` writes overlays for the first 50 paired pages with
 text differences; it does not change the verdict. Two scans can look
 different and still return 0. To compare the words in image-only scans,
 run `pdf-workbench ocr` on each file first and compare the searchable PDFs.
