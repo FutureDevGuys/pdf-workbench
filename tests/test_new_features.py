@@ -9,7 +9,7 @@ import pytest
 from conftest import ASSET_PAGE_COUNT, make_pdf
 from helpers import npages, page_text
 from PIL import Image
-from pypdf import PdfReader
+from pypdf import PdfReader, PdfWriter
 from reportlab.lib.utils import ImageReader
 from reportlab.pdfgen import canvas as rl_canvas
 
@@ -351,6 +351,49 @@ def test_bookmarks_json(assets, tmp_path, capsys):
     assert run("bookmarks", tmp_path / "c.pdf", "--json") == 0
     payload = json.loads(capsys.readouterr().out)
     assert payload[0] == {"level": 0, "title": "001_invoice", "page": 1}
+
+
+@pytest.mark.parametrize("command", ["info", "bookmarks"])
+@pytest.mark.parametrize("prompted", [True, False], ids=["prompted", "explicit"])
+def test_encrypted_inspection_keeps_json_on_stdout(command, prompted, tmp_path, monkeypatch, capsys):
+    password = "fictional-json-test-password"
+    pdf = tmp_path / "locked-report.pdf"
+    writer = PdfWriter()
+    writer.add_blank_page(width=612, height=792)
+    writer.add_outline_item("Fictional chapter", page_number=0)
+    writer.encrypt(password, algorithm="AES-256")
+    with pdf.open("wb") as fh:
+        writer.write(fh)
+    before = pdf.read_bytes(), pdf.stat().st_mtime_ns
+
+    prompts = []
+
+    def ask(prompt):
+        prompts.append(prompt)
+        return password
+
+    monkeypatch.setattr("getpass.getpass", ask)
+    args = [command, pdf, "--json"]
+    if not prompted:
+        args.extend(["--password", password])
+    assert run(*args) == 0
+    captured = capsys.readouterr()
+    payload = json.loads(captured.out)
+    if command == "info":
+        assert payload["pages"] == 1
+        assert payload["encrypted"] is True
+        assert payload["bookmarks"] == 1
+    else:
+        assert payload == [{"level": 0, "title": "Fictional chapter", "page": 1}]
+    if prompted:
+        assert len(prompts) == 1
+        assert f"Encrypted PDF: {pdf.name}" in captured.err
+    else:
+        assert prompts == []
+        assert captured.err == ""
+    assert password not in captured.out + captured.err
+    assert (pdf.read_bytes(), pdf.stat().st_mtime_ns) == before
+    assert list(tmp_path.iterdir()) == [pdf]
 
 
 def test_forms_json(form_pdf, capsys):
