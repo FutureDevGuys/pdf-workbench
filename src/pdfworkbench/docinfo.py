@@ -5,6 +5,9 @@ from collections import Counter
 from pathlib import Path
 from typing import Dict, Optional
 
+from pypdf import PdfReader
+from pypdf.generic import ArrayObject, DictionaryObject, IndirectObject, StreamObject
+
 from .errors import WorkbenchError
 from .pdfio import clone_writer, get_pdf_reader, write_pdf
 from .utils import human_size
@@ -26,6 +29,50 @@ def _count_outline(items) -> int:
             count += _count_outline(item)
         else:
             count += 1
+    return count
+
+
+def _resolve_object(value):
+    return value.get_object() if isinstance(value, IndirectObject) else value
+
+
+def _count_embedded_files(reader: PdfReader) -> int:
+    """Count attachment name-tree entries without fetching their file contents."""
+    catalog = getattr(reader, "root_object", None)
+    if catalog is None:  # pypdf 4.0 exposes the catalog through the trailer.
+        catalog = reader.trailer["/Root"]
+    names = _resolve_object(catalog.get("/Names"))
+    if not isinstance(names, DictionaryObject):
+        return 0
+
+    count = 0
+    pending = [names.get("/EmbeddedFiles")]
+    visited = set()
+    while pending:
+        node = _resolve_object(pending.pop())
+        if not isinstance(node, DictionaryObject) or id(node) in visited:
+            continue
+        visited.add(id(node))
+
+        # Entries alternate between their primary name and their file specification.
+        # Repeated names and alternative names in a file specification don't change the count.
+        entries = _resolve_object(node.get("/Names"))
+        if isinstance(entries, ArrayObject):
+            for index in range(1, len(entries), 2):
+                if not isinstance(_resolve_object(entries[index - 1]), (str, bytes)):
+                    continue
+                spec = _resolve_object(entries[index])
+                if isinstance(spec, DictionaryObject):
+                    streams = _resolve_object(spec.get("/EF"))
+                    if isinstance(streams, DictionaryObject) and any(
+                        isinstance(value, (IndirectObject, StreamObject))
+                        for value in streams.values()
+                    ):
+                        count += 1
+
+        kids = _resolve_object(node.get("/Kids"))
+        if isinstance(kids, ArrayObject):
+            pending.extend(kids)
     return count
 
 
@@ -53,7 +100,7 @@ def pdf_info(path: Path, password: Optional[str] = None) -> Dict:
     except Exception:
         outline_count = 0
     try:
-        attachment_count = len(reader.attachments)
+        attachment_count = _count_embedded_files(reader)
     except Exception:
         attachment_count = 0
     try:
