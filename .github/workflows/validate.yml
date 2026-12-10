@@ -24,6 +24,32 @@ jobs:
       - name: Test the checkout
         if: matrix.python != '3.13'
         run: python -m pytest
+      - name: Smoke-test document Info and attachments with pypdf 4.0.0
+        if: matrix.python == '3.9'
+        run: |
+          floor="$(mktemp -d "$RUNNER_TEMP/pypdf-floor.XXXXXX")"
+          trap 'rm -rf -- "$floor"' EXIT
+          printf '%s\n' 'pypdf==4.0.0 --hash=sha256:071d837f9d109c260cc70b026d3ffad3db6f905131b51f39fe74f2fa435ea003' > "$floor/requirements.txt"
+          python -m pip --isolated --disable-pip-version-check download \
+            --no-cache-dir --no-deps --only-binary=:all: --require-hashes \
+            --index-url https://pypi.org/simple --dest "$floor" -r "$floor/requirements.txt"
+          python -m zipfile -e "$floor/pypdf-4.0.0-py3-none-any.whl" "$floor/imports"
+          export PYTHONPATH="$floor/imports:$PWD/src"
+          python - "$floor/imports" \
+            tests/test_docinfo.py tests/test_metadata_clear.py tests/test_attachments.py <<'PY'
+          import sys
+          from pathlib import Path
+
+          import pypdf
+          import pytest
+
+          expected = Path(sys.argv[1], "pypdf", "__init__.py").resolve()
+          actual = Path(pypdf.__file__).resolve()
+          if pypdf.__version__ != "4.0.0" or actual != expected:
+              raise SystemExit(f"Expected pypdf 4.0.0 from {expected}; got {pypdf.__version__} from {actual}")
+          print(f"Using pypdf {pypdf.__version__} from {actual}")
+          raise SystemExit(pytest.main(sys.argv[2:]))
+          PY
       - name: Test the unpacked source distribution
         if: matrix.python == '3.13'
         run: |
