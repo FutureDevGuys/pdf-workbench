@@ -145,19 +145,31 @@ def format_info(info: Dict) -> str:
 
 def set_metadata(input_pdf: Path, output: Path, updates: Dict[str, str],
                  clear: bool = False, password: Optional[str] = None) -> Path:
-    """Set document metadata fields (title, author, subject, keywords,
-    creator, producer). ``clear`` wipes existing metadata first."""
+    """Set document Info fields. ``clear`` drops existing Info, not other metadata."""
     unknown = set(k.lower() for k in updates) - set(METADATA_KEYS)
     if unknown:
         raise WorkbenchError(
             "Unknown metadata field(s): " + ", ".join(sorted(unknown))
             + ". Choose from: " + ", ".join(sorted(METADATA_KEYS)))
     reader = get_pdf_reader(input_pdf, ask_password=True, password=password)
-    writer = clone_writer(reader)
     if clear:
         try:
-            writer.metadata = {}
-        except Exception:
-            pass
+            # Exclude the old Info object from the clone rather than copy its
+            # entries and rely on a metadata setter absent in older pypdf.
+            reader.trailer.pop("/Info", None)
+            if "/Info" in reader.trailer:
+                raise ValueError("The trailer still contains /Info")
+            writer = clone_writer(reader)
+            if isinstance(writer._info, IndirectObject):
+                # pypdf 4.0/4.1 kept the constructor's reference when cloning
+                # without /Info. It may now refer to the cloned page tree.
+                writer._info = writer._add_object(DictionaryObject())
+            info = _resolve_object(writer._info)
+            if info is not None and (not isinstance(info, DictionaryObject) or info):
+                raise ValueError("The cloned document does not have empty Info")
+        except Exception as exc:
+            raise WorkbenchError("Could not clear document Info metadata; no output was written.") from exc
+    else:
+        writer = clone_writer(reader)
     writer.add_metadata({METADATA_KEYS[k.lower()]: v for k, v in updates.items()})
     return write_pdf(writer, output)
