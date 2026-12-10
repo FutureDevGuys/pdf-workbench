@@ -5,6 +5,7 @@ import datetime as dt
 import getpass
 import os
 import stat
+import sys
 import tempfile
 from contextlib import contextmanager
 from pathlib import Path
@@ -55,7 +56,7 @@ def get_pdf_reader(path: Path, password_cache: Optional[Dict[str, str]] = None,
             return reader
     if not ask_password:
         raise WorkbenchError(f"Encrypted PDF needs a password: {path}")
-    print(f"Encrypted PDF: {path.name}")
+    print(f"Encrypted PDF: {path.name}", file=sys.stderr)
     pw = getpass.getpass("Password (blank to skip): ")
     if not pw:
         raise WorkbenchError(f"Skipped encrypted PDF without password: {path}")
