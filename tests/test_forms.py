@@ -8,7 +8,6 @@ from pdfworkbench.cli import main
 from pdfworkbench.errors import WorkbenchError
 from pdfworkbench.forms import fill_form, list_form_fields, load_fill_values
 
-
 CHOICE_SELECTION = ["Alpha", "Béta"]
 CHOICE_LITERAL = repr(CHOICE_SELECTION)
 
