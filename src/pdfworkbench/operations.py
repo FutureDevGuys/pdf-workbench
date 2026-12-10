@@ -195,11 +195,17 @@ def split_pdf(input_pdf: Path, output_folder: Path, groups: Optional[str] = None
               password: Optional[str] = None) -> List[Path]:
     """Split into per-page files, fixed-size chunks (every=N), or explicit
     semicolon-separated groups like '1-3;4-5;6-last'."""
+    group_specs = None
+    if groups is not None:
+        group_specs = [group for group in groups.split(";") if group.strip()]
+        if not group_specs:
+            raise WorkbenchError("Split groups cannot be blank. Supply at least one page "
+                                 "spec or omit --groups to split one PDF per page.")
+
     reader = get_pdf_reader(input_pdf, ask_password=True, password=password)
     total = len(reader.pages)
-    output_folder.mkdir(parents=True, exist_ok=True)
-    if groups and groups.strip():
-        page_groups = [parse_page_spec(g.strip(), total) for g in groups.split(";") if g.strip()]
+    if group_specs is not None:
+        page_groups = [parse_page_spec(group, total) for group in group_specs]
     elif every is not None:
         if every < 1:
             raise WorkbenchError("--every must be at least 1.")
@@ -207,6 +213,7 @@ def split_pdf(input_pdf: Path, output_folder: Path, groups: Optional[str] = None
                        for s in range(1, total + 1, every)]
     else:
         page_groups = [[p] for p in range(1, total + 1)]
+    output_folder.mkdir(parents=True, exist_ok=True)
     outputs: List[Path] = []
     names = _numbered_part_names(input_pdf, len(page_groups))
     for pages, out in zip(page_groups, _split_outputs(input_pdf, output_folder, names, overwrite)):

@@ -448,7 +448,7 @@ def cmd_split(args) -> int:
     pdf = Path(args.pdf).expanduser().resolve()
     folder = Path(args.output_folder).expanduser() if args.output_folder \
         else pdf.parent / f"{pdf.stem}_split"
-    chosen = [bool(args.groups), bool(args.every), args.by_bookmarks,
+    chosen = [args.groups is not None, args.every is not None, args.by_bookmarks,
               args.max_mb is not None]
     if sum(chosen) > 1:
         raise WorkbenchError(
