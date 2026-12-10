@@ -1101,7 +1101,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("pdf")
     p.add_argument("--set", action="append", metavar="FIELD=VALUE",
                    help="Set a field: title, author, subject, keywords, creator, producer.")
-    p.add_argument("--clear", action="store_true", help="Clear existing metadata first.")
+    p.add_argument("--clear", action="store_true",
+                   help="Clear existing document Info fields, not XMP, page metadata, or content.")
     _add_password(p); _add_output(p)
 
     p = add("info", cmd_info, "Show a summary: pages, sizes, security, metadata.")
