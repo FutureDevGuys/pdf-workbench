@@ -6,26 +6,29 @@ import difflib
 from pathlib import Path
 from typing import Dict, List, Optional
 
+from .errors import WorkbenchError
 from .pdfio import get_pdf_reader
+
+
+def _extract_page_text(reader, path: Path, page: int) -> str:
+    try:
+        return reader.pages[page - 1].extract_text() or ""
+    except Exception as exc:
+        raise WorkbenchError(f"Could not extract text from {path} (page {page}).") from exc
 
 
 def compare_pdfs(first: Path, second: Path, password: Optional[str] = None) -> Dict:
     """Text-level comparison. Returns counts, differing page numbers, and
     a unified diff per differing page. ``identical`` is True only when
-    page counts match and no page's text differs."""
+    page counts match and no page's text differs. Raises WorkbenchError
+    if text extraction fails on either side of a paired page."""
     reader_a = get_pdf_reader(first, ask_password=True, password=password)
     reader_b = get_pdf_reader(second, ask_password=True, password=password)
     pages_a, pages_b = len(reader_a.pages), len(reader_b.pages)
     diffs: Dict[int, str] = {}
     for p in range(1, min(pages_a, pages_b) + 1):
-        try:
-            text_a = reader_a.pages[p - 1].extract_text() or ""
-        except Exception:
-            text_a = ""
-        try:
-            text_b = reader_b.pages[p - 1].extract_text() or ""
-        except Exception:
-            text_b = ""
+        text_a = _extract_page_text(reader_a, first, p)
+        text_b = _extract_page_text(reader_b, second, p)
         if text_a != text_b:
             diff = "\n".join(difflib.unified_diff(
                 text_a.splitlines(), text_b.splitlines(),
