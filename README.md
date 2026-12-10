@@ -105,6 +105,11 @@ and `compare` accept `--json` for machine-readable output. With
 `compare --json --visual`, `visual_outputs` lists the overlay files
 actually written, or is empty when none were written.
 
+`forms --json` keeps the display string `value` and the list of options `states`.
+For a choice field whose PDF value is an array of decoded text strings, it also
+lists `selected_values` in stored order (an empty array is `[]`). It omits this
+field for single values, missing values, or arrays containing non-text items.
+
 `pdf-to-images` numbers each occupied page image name separately. Pass
 `--overwrite` to replace the original page image names instead.
 

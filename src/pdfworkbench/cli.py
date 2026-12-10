@@ -858,9 +858,17 @@ def cmd_forms(args) -> int:
         return _finish(output, open_output=args.open_output)
     fields = list_form_fields(pdf, password=args.password)
     if args.json:
-        payload = {name: {"type": info["type"], "value": str(info.get("value") or ""),
-                          "states": info.get("states", [])}
-                   for name, info in fields.items()}
+        from pypdf.generic import ArrayObject, TextStringObject
+
+        payload = {}
+        for name, info in fields.items():
+            value = info.get("value")
+            entry = {"type": info["type"], "value": str(value or ""),
+                     "states": info.get("states", [])}
+            if (info["type"] == "Ch" and isinstance(value, ArrayObject)
+                    and all(isinstance(selection, TextStringObject) for selection in value)):
+                entry["selected_values"] = [str(selection) for selection in value]
+            payload[name] = entry
         print(json.dumps(payload, indent=2))
         return 0
     if not fields:
