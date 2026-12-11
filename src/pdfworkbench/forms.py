@@ -56,22 +56,35 @@ def load_fill_values(pairs=None, json_file: Optional[Path] = None) -> Dict[str, 
     return values
 
 
-def _flatten_targets(writer: PdfWriter, values: Dict[str, str]):
-    fields = writer.get_fields() or {}
-    selected = {}
-    widgets = {}
-    for name in values:
-        field = fields[name].indirect_reference.get_object()
+def _inherits_text_field_type(field: DictionaryObject) -> bool:
+    seen = {id(field)}
+    while "/Parent" in field:
+        field = field["/Parent"]
+        if not isinstance(field, DictionaryObject) or id(field) in seen:
+            return False
+        seen.add(id(field))
+        if "/FT" in field:
+            return field["/FT"] == "/Tx"
+    return False
+
+
+def _target_widgets(
+    selected: Dict[str, DictionaryObject], operation: str,
+) -> Dict[int, str]:
+    widgets: Dict[int, str] = {}
+    for name, field in selected.items():
         field_type = field.get("/FT")
+        if operation == "fill" and "/FT" not in field and _inherits_text_field_type(field):
+            field_type = "/Tx"
         if field_type not in ("/Tx", "/Ch", "/Btn") or (
             field_type == "/Btn"
             and int(field.get("/Ff", 0)) & FieldDictionaryAttributes.FfBits.Pushbutton
         ):
-            raise WorkbenchError(f"Cannot flatten field {name!r}: unsupported field type.")
+            raise WorkbenchError(f"Cannot {operation} field {name!r}: unsupported field type.")
         children = field.get("/Kids")
         children = children.get_object() if children is not None else ArrayObject()
         if not isinstance(children, ArrayObject):
-            raise WorkbenchError(f"Cannot flatten field {name!r}: invalid widget list.")
+            raise WorkbenchError(f"Cannot {operation} field {name!r}: invalid widget list.")
         if field.get("/Subtype") == "/Widget" and not children:
             own_widgets = [field]
         elif field.get("/Subtype") != "/Widget" and children:
@@ -84,15 +97,14 @@ def _flatten_targets(writer: PdfWriter, values: Dict[str, str]):
                 or widget["/Parent"] is not field
                 for widget in own_widgets
             ):
-                raise WorkbenchError(f"Cannot flatten field {name!r}: not a terminal form field.")
+                raise WorkbenchError(f"Cannot {operation} field {name!r}: not a terminal form field.")
         else:
-            raise WorkbenchError(f"Cannot flatten field {name!r}: no usable widgets.")
-        selected[name] = field
+            raise WorkbenchError(f"Cannot {operation} field {name!r}: no usable widgets.")
         for widget in own_widgets:
             if id(widget) in widgets:
-                raise WorkbenchError(f"Cannot flatten field {name!r}: ambiguous widget reference.")
+                raise WorkbenchError(f"Cannot {operation} field {name!r}: ambiguous widget reference.")
             widgets[id(widget)] = name
-    return selected, widgets
+    return widgets
 
 
 def _coordinates(obj, count: int) -> Optional[Tuple[float, ...]]:
@@ -181,6 +193,20 @@ def _copy_page_drawing_resources(page) -> DictionaryObject:
     return resources.setdefault(NameObject("/XObject"), DictionaryObject())
 
 
+def _update_widget(writer: PdfWriter, page, ref, name: str, value: str, **kwargs) -> None:
+    # pypdf also matches the unqualified /T. Present only the exact selected
+    # widget so a short name cannot modify another field with the same name.
+    annots_key = NameObject("/Annots")
+    original = page.raw_get(annots_key)
+    try:
+        page[annots_key] = ArrayObject([ref])
+        writer.update_page_form_field_values(
+            page, {name: value}, auto_regenerate=None, **kwargs,
+        )
+    finally:
+        page[annots_key] = original
+
+
 def _widget_mapping_name(xobjects: DictionaryObject) -> str:
     # pypdf uses the mapping name as the suffix of its page-local /Fm_ resource.
     index = len(xobjects)
@@ -203,26 +229,17 @@ def _paint_widget(writer: PdfWriter, page, ref, name: str, value: str,
         # also change an unrelated widget sharing that stream. Allocate a new one.
         widget.pop(NameObject("/AP"), None)
     existing = set(xobjects)
-    annots_key = NameObject("/Annots")
-    original = page.raw_get(annots_key)
     mapping_key = NameObject("/TM")
     mapping_name = _widget_mapping_name(xobjects)
     owners = (field,) if field is widget else (field, widget)
     mappings = [owner.raw_get(mapping_key) if mapping_key in owner else None for owner in owners]
     try:
-        # The native writer reuses existing /Fm_ names. Give each selected
-        # widget its own temporary mapping name without changing its real /T.
-        # Older pypdf derives a text stamp's name from the widget itself.
+        # pypdf reuses existing /Fm_ names, and older versions derive the
+        # text stamp name from the widget rather than its owning field.
         for owner in owners:
             owner[mapping_key] = TextStringObject(mapping_name)
-        # pypdf also matches the unqualified /T. Present only the exact selected
-        # widget so a short name cannot modify another field with the same name.
-        page[annots_key] = ArrayObject([ref])
-        writer.update_page_form_field_values(
-            page, {mapping_name: value}, auto_regenerate=None, flatten=True,
-        )
+        _update_widget(writer, page, ref, mapping_name, value, flatten=True)
     finally:
-        page[annots_key] = original
         for owner, previous in zip(owners, mappings):
             if previous is None:
                 owner.pop(mapping_key, None)
@@ -269,7 +286,9 @@ def _flatten_form_fields(writer: PdfWriter, values: Dict[str, str]) -> None:
     form = writer.root_object["/AcroForm"]
     if "/XFA" in form:
         raise WorkbenchError("Cannot flatten XFA forms.")
-    selected, widgets = _flatten_targets(writer, values)
+    fields = writer.get_fields() or {}
+    selected = {name: fields[name].indirect_reference.get_object() for name in values}
+    widgets = _target_widgets(selected, "flatten")
     selected_ids = {id(field) for field in selected.values()}
     placed = set()
     painted_pages = []
@@ -330,6 +349,113 @@ def _flatten_form_fields(writer: PdfWriter, values: Dict[str, str]) -> None:
         raise WorkbenchError("Cannot flatten forms: another field has the same qualified name.")
 
 
+def _detach_text_appearance(writer: PdfWriter, widget, name: str) -> Optional[StreamObject]:
+    if "/AP" not in widget:
+        return None
+    appearance = widget["/AP"]
+    if isinstance(appearance, NullObject):
+        widget.pop(NameObject("/AP"), None)
+        return None
+    if not isinstance(appearance, DictionaryObject):
+        raise WorkbenchError(f"Cannot fill field {name!r}: invalid appearance dictionary.")
+    # Some PDFs share the /AP map or /N stream. pypdf may modify the map and
+    # replace the stream in place, so give the selected widget private copies.
+    # Leave rollover and down references alone.
+    local = DictionaryObject(appearance)
+    widget[NameObject("/AP")] = local
+    if "/N" not in local:
+        return None
+    normal = local["/N"]
+    if isinstance(normal, NullObject):
+        local.pop(NameObject("/N"))
+        return None
+    if not isinstance(normal, StreamObject):
+        raise WorkbenchError(f"Cannot fill field {name!r}: invalid normal appearance.")
+    independent = normal.clone(writer, force_duplicate=True)
+    reference = getattr(independent, "indirect_reference", None)
+    if reference is None or independent is normal:
+        raise WorkbenchError(f"Cannot fill field {name!r}: cannot isolate its normal appearance.")
+    local[NameObject("/N")] = reference
+    return independent
+
+
+def _fill_legacy_text_widget(writer: PdfWriter, page, ref, field, name: str, value: str) -> None:
+    widget = ref.get_object()
+    keys = [NameObject(k) for k in ("/T", "/FT", "/Ff", "/Opt", "/DR", "/DA", "/V")]
+    original = {key: widget.raw_get(key) for key in keys if key in widget}
+    try:
+        # Older pypdf regenerates only a merged text field/widget. Present an
+        # equivalent input to its public updater without changing the form tree.
+        widget[NameObject("/T")] = TextStringObject(name)
+        widget[NameObject("/FT")] = field["/FT"]
+        ancestor = field
+        seen = set()
+        while isinstance(ancestor, DictionaryObject) and id(ancestor) not in seen:
+            seen.add(id(ancestor))
+            for key in ("/Ff", "/Opt", "/DR"):
+                if key in ancestor and key not in widget:
+                    widget[NameObject(key)] = ancestor[key]
+            ancestor = ancestor["/Parent"] if "/Parent" in ancestor else None
+        _update_widget(writer, page, ref, name, value)
+        field[NameObject("/V")] = widget["/V"]
+    finally:
+        for key in keys:
+            if key in original:
+                widget[key] = original[key]
+            else:
+                widget.pop(key, None)
+
+
+def _fill_live_fields(writer: PdfWriter, fields: Dict, values: Dict[str, str]) -> None:
+    # Use the reader's exact names, and recover the same nodes in the existing
+    # clone. This also works on pypdf 4.0, which has no writer.get_fields().
+    selected = {name: fields[name].indirect_reference.clone(writer).get_object() for name in values}
+    widgets = _target_widgets(selected, "fill")
+    legacy_fields = not hasattr(writer, "get_fields")
+    type_key = NameObject("/FT")
+    updated = set()
+    for page in writer.pages:
+        refs = page.get("/Annots")
+        refs = refs.get_object() if refs is not None else None
+        if not isinstance(refs, ArrayObject):
+            continue
+        for ref in refs:
+            widget = ref.get_object()
+            name = widgets.get(id(widget))
+            if name is None:
+                continue
+            field = selected[name]
+            # Validation accepts a missing /FT here only for inherited text.
+            inherited_type = type_key not in field
+            text_field = inherited_type or field[type_key] in ("/Tx", "/Ch")
+            before = _detach_text_appearance(writer, widget, name) if text_field else None
+            if inherited_type:
+                field[type_key] = NameObject("/Tx")
+            try:
+                if legacy_fields and text_field and widget is not field:
+                    _fill_legacy_text_widget(writer, page, ref, field, name, values[name])
+                else:
+                    _update_widget(writer, page, ref, name, values[name])
+            finally:
+                if inherited_type:
+                    field.pop(type_key, None)
+            if text_field:
+                appearance = widget["/AP"] if "/AP" in widget else {}
+                normal = appearance["/N"] if "/N" in appearance else None
+                if (
+                    not isinstance(normal, StreamObject)
+                    or normal is before
+                    or field.get("/V") != values[name]
+                ):
+                    # In particular, older pypdf releases can update a parent
+                    # field value but not generate a separate text widget's AP.
+                    raise WorkbenchError(f"Cannot fill field {name!r}: pypdf did not update its text appearance.")
+            updated.add(name)
+    if missing := set(values) - updated:
+        names = ", ".join(sorted(missing))
+        raise WorkbenchError(f"Cannot fill form field(s) without a page widget: {names}.")
+
+
 def fill_form(input_pdf: Path, output: Path, values: Dict[str, str],
               flatten: bool = False, password: Optional[str] = None) -> Path:
     """Fill form fields by name. ``flatten`` bakes values into the page
@@ -338,11 +464,10 @@ def fill_form(input_pdf: Path, output: Path, values: Dict[str, str],
         raise WorkbenchError("No form values given.")
     reader = get_pdf_reader(input_pdf, ask_password=True, password=password)
     try:
-        known = set(str(k) for k in (reader.get_fields() or {}))
+        fields = {str(name): field for name, field in (reader.get_fields() or {}).items()}
     except Exception as exc:
-        if not flatten:
-            raise
         raise WorkbenchError(f"Could not inspect form fields in {input_pdf}: {exc}") from exc
+    known = set(fields)
     unknown = set(values) - known
     if unknown:
         raise WorkbenchError(
@@ -350,30 +475,18 @@ def fill_form(input_pdf: Path, output: Path, values: Dict[str, str],
             + (". Available: " + ", ".join(sorted(known)) if known else
                ". This PDF has no form fields."))
     writer = PdfWriter()
-    supports_flatten = "flatten" in inspect.signature(writer.update_page_form_field_values).parameters
-    if flatten:
-        if not supports_flatten:
-            raise WorkbenchError("This pypdf version cannot flatten forms; "
-                                 "upgrade pypdf to a version that supports form flattening.")
-        try:
-            writer.clone_document_from_reader(reader)
-            _flatten_form_fields(writer, values)
-        except WorkbenchError:
-            raise
-        except Exception as exc:
-            raise WorkbenchError(f"Could not flatten form in {input_pdf}: {exc}") from exc
-        return write_pdf(writer, output)
-
-    writer.append(reader)
-    kwargs = {"auto_regenerate": False}
-    if supports_flatten:
-        kwargs["flatten"] = False
+    if flatten and "flatten" not in inspect.signature(writer.update_page_form_field_values).parameters:
+        raise WorkbenchError("This pypdf version cannot flatten forms; "
+                             "upgrade pypdf to a version that supports form flattening.")
     try:
-        writer.update_page_form_field_values(None, values, **kwargs)
-    except TypeError:
-        for page in writer.pages:
-            try:
-                writer.update_page_form_field_values(page, values, **kwargs)
-            except Exception:
-                continue
+        writer.clone_document_from_reader(reader)
+        if flatten:
+            _flatten_form_fields(writer, values)
+        else:
+            _fill_live_fields(writer, fields, values)
+    except WorkbenchError:
+        raise
+    except Exception as exc:
+        operation = "flatten" if flatten else "fill"
+        raise WorkbenchError(f"Could not {operation} form in {input_pdf}: {exc}") from exc
     return write_pdf(writer, output)

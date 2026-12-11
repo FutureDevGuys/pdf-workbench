@@ -6,6 +6,8 @@ import pytest
 from pypdf import PdfReader, PdfWriter
 from pypdf.generic import (
     ArrayObject,
+    BooleanObject,
+    ContentStream,
     DecodedStreamObject,
     DictionaryObject,
     NameObject,
@@ -413,6 +415,187 @@ def test_flatten_draws_at_widget_after_existing_page_transform(form_pdf, tmp_pat
     checkbox_interior = (77, 227, 87, 237)
     assert before.crop(checkbox_interior).getextrema() == (255, 255)
     assert after.crop(checkbox_interior).getextrema()[0] < 100
+
+
+@pytest.fixture
+def interactive_namesake_form(tmp_path):
+    raw = tmp_path / "unlinked-interactive.pdf"
+    canvas = rl_canvas.Canvas(str(raw), pagesize=(612, 792))
+    canvas.drawString(72, 700, "Interactive form")
+    for name, value, y in (
+        ("full_name", "Original Root", 600),
+        ("nested_name", "Original Nested", 500),
+        ("nested_other", "Original Root", 450),
+    ):
+        canvas.acroForm.textfield(name=name, value=value, x=72, y=y, width=220, height=24)
+    canvas.acroForm.checkbox(name="agree", x=72, y=550)
+    canvas.textAnnotation("Retained note", Rect=(330, 540, 360, 570))
+    canvas.save()
+
+    writer = PdfWriter(clone_from=PdfReader(raw))
+    fields = writer._root_object["/AcroForm"]["/Fields"]
+    refs = {ref.get_object()["/T"]: ref for ref in fields}
+    namesake, other = refs["nested_name"], refs["nested_other"]
+    section = DictionaryObject({
+        NameObject("/T"): TextStringObject("section"),
+        NameObject("/Kids"): ArrayObject([namesake, other]),
+    })
+    section_ref = writer._add_object(section)
+    for ref, name in ((namesake, "full_name"), (other, "other")):
+        widget = ref.get_object()
+        widget[NameObject("/T")] = TextStringObject(name)
+        widget[NameObject("/Parent")] = section_ref
+    fields[:] = [ref for ref in fields if ref not in (namesake, other)] + [section_ref]
+    # Two fields with the same original value legitimately share their stream.
+    root_appearance = refs["full_name"].get_object()["/AP"].raw_get(NameObject("/N"))
+    other.get_object()["/AP"][NameObject("/N")] = root_appearance
+
+    path = tmp_path / "interactive-namesakes.pdf"
+    with path.open("wb") as stream:
+        writer.write(stream)
+    original = path.read_bytes(), path.stat().st_mtime_ns
+    yield path
+    assert (path.read_bytes(), path.stat().st_mtime_ns) == original
+
+
+def interactive_widgets(reader):
+    widgets = {}
+    for ref in reader.pages[0]["/Annots"]:
+        annotation = ref.get_object()
+        if annotation["/Subtype"] == "/Widget":
+            name = annotation["/T"]
+            parent = annotation.get("/Parent")
+            if parent is not None:
+                name = f"{parent.get_object()['/T']}.{name}"
+            widgets[name] = annotation
+    return widgets
+
+
+def fill_interactively(source, output, updates):
+    args = ["forms", str(source), "-o", str(output)]
+    for name, value in updates:
+        args.extend(("--fill", f"{name}={value}"))
+    return main(args)
+
+
+def normal_appearance_text(widget, reader):
+    stream = ContentStream(widget["/AP"]["/N"], reader)
+    return "".join(str(operands[0]) for operands, op in stream.operations if op == b"Tj")
+
+
+@pytest.mark.parametrize(
+    "updates",
+    [
+        pytest.param((("full_name", "Updated Root"),), id="top-only"),
+        pytest.param((("section.full_name", "Updated Nested"),), id="qualified-only"),
+        pytest.param(
+            (("full_name", "Updated Root"), ("section.full_name", "Updated Nested")), id="top-first",
+        ),
+        pytest.param(
+            (("section.full_name", "Updated Nested"), ("full_name", "Updated Root")), id="nested-first",
+        ),
+    ],
+)
+def test_interactive_fill_updates_exact_names_and_keeps_widgets(
+    interactive_namesake_form, tmp_path, updates,
+):
+    source = PdfReader(interactive_namesake_form)
+    out = tmp_path / "interactive-filled.pdf"
+    assert fill_interactively(interactive_namesake_form, out, updates) == 0
+    filled = PdfReader(out)
+    fields = filled.get_fields()
+    assert set(fields) == set(source.get_fields())
+    expected = {"full_name": "Original Root", "section.full_name": "Original Nested"}
+    expected.update(updates)
+    assert {name: fields[name]["/V"] for name in expected} == expected
+    assert fields["agree"]["/V"] == "/Off"
+    assert annotation_summary(filled) == annotation_summary(source)
+    assert "Updated" not in filled.pages[0].extract_text()
+
+    widgets = interactive_widgets(filled)
+    originals = interactive_widgets(source)
+    assert widgets.keys() == originals.keys()
+    for name in widgets:
+        assert widgets[name]["/Rect"] == originals[name]["/Rect"]
+        assert widgets[name].get("/Ff", 0) == originals[name].get("/Ff", 0)
+    assert {name: normal_appearance_text(widgets[name], filled) for name in expected} == expected
+
+
+def test_interactive_fill_preserves_unselected_shared_appearance(interactive_namesake_form, tmp_path):
+    source = PdfReader(interactive_namesake_form)
+    originals = interactive_widgets(source)
+    top, other = (originals[name]["/AP"] for name in ("full_name", "section.other"))
+    assert top.raw_get(NameObject("/N")) == other.raw_get(NameObject("/N"))
+    original_stream = other["/N"].get_data()
+    out = tmp_path / "interactive-shared.pdf"
+    assert fill_interactively(interactive_namesake_form, out, [("full_name", "Updated Root")]) == 0
+    filled = PdfReader(out)
+    widgets = interactive_widgets(filled)
+    assert filled.get_fields()["section.other"]["/V"] == "Original Root"
+    assert widgets["section.other"]["/AP"]["/N"].get_data() == original_stream
+    assert normal_appearance_text(widgets["full_name"], filled) == "Updated Root"
+
+
+def test_interactive_fill_only_changes_selected_widget_render(interactive_namesake_form, tmp_path):
+    pdfium = pytest.importorskip("pypdfium2", reason="optional render dependency")
+    out = tmp_path / "interactive-render.pdf"
+    assert fill_interactively(
+        interactive_namesake_form, out, [("full_name", "Updated Root")],
+    ) == 0
+
+    def live_form(path):
+        with closing(pdfium.PdfDocument(str(path))) as document:
+            document.init_forms()
+            with closing(document[0]) as page, closing(page.render(draw_annots=True)) as bitmap:
+                return bitmap.to_pil().convert("RGB")
+
+    before, after = map(live_form, (interactive_namesake_form, out))
+    changed = set()
+    for name, widget in interactive_widgets(PdfReader(interactive_namesake_form)).items():
+        left, bottom, right, top = map(int, widget["/Rect"])
+        rect = (left, before.height - top, right, before.height - bottom)
+        if before.crop(rect).tobytes() != after.crop(rect).tobytes():
+            changed.add(name)
+    assert changed == {"full_name"}
+
+
+@pytest.mark.skipif(hasattr(PdfWriter, "get_fields"), reason="legacy pypdf fill compatibility")
+def test_legacy_interactive_fill_preserves_inherited_text_type(form_pdf, tmp_path):
+    writer = PdfWriter(clone_from=PdfReader(form_pdf))
+    form = writer._root_object["/AcroForm"]
+    fields = form["/Fields"]
+    ref = next(ref for ref in fields if ref.get_object().get("/T") == "full_name")
+    widget = ref.get_object()
+    section = DictionaryObject({
+        NameObject("/T"): TextStringObject("section"),
+        NameObject("/FT"): widget.pop(NameObject("/FT")),
+        NameObject("/Kids"): ArrayObject([ref]),
+    })
+    section_ref = writer._add_object(section)
+    widget[NameObject("/Parent")] = section_ref
+    widget[NameObject("/V")] = TextStringObject("Original Value")
+    widget.pop(NameObject("/AP"))
+    fields[fields.index(ref)] = section_ref
+    form[NameObject("/NeedAppearances")] = BooleanObject(True)
+    source = tmp_path / "inherited-text.pdf"
+    with source.open("wb") as stream:
+        writer.write(stream)
+    original = source.read_bytes(), source.stat().st_mtime_ns
+
+    out = tmp_path / "inherited-filled.pdf"
+    name, update = "section.full_name", "Different New Text"
+    assert fill_interactively(source, out, [(name, update)]) == 0
+    filled = PdfReader(out)
+    assert filled.get_fields()[name]["/V"] == update
+    widget = interactive_widgets(filled)[name]
+    assert "/FT" not in widget
+    assert widget["/Parent"]["/FT"] == "/Tx"
+    assert widget["/V"] == update
+    # Legacy versions may leave the appearance to the viewer. When an
+    # appearance is written, it must draw the updated text.
+    if "/AP" in widget:
+        assert normal_appearance_text(widget, filled) == update
+    assert (source.read_bytes(), source.stat().st_mtime_ns) == original
 
 
 def test_load_fill_values_pairs_and_json(tmp_path):
