@@ -1,8 +1,19 @@
+import inspect
 import json
+from contextlib import closing
 
 import pytest
 from pypdf import PdfReader, PdfWriter
-from pypdf.generic import ArrayObject, DictionaryObject, NameObject, NumberObject, TextStringObject
+from pypdf.generic import (
+    ArrayObject,
+    DecodedStreamObject,
+    DictionaryObject,
+    NameObject,
+    NumberObject,
+    TextStringObject,
+)
+from reportlab.lib.colors import black, white
+from reportlab.pdfgen import canvas as rl_canvas
 
 from pdfworkbench.cli import main
 from pdfworkbench.errors import WorkbenchError
@@ -109,13 +120,299 @@ def test_fill_pdf_without_form(invoice_pdf, tmp_path):
         fill_form(invoice_pdf, tmp_path / "x.pdf", {"full_name": "X"})
 
 
-def test_flatten_bakes_value(form_pdf, tmp_path):
-    out = fill_form(form_pdf, tmp_path / "flat.pdf", {"full_name": "Baked In"},
-                    flatten=True)
-    fields = PdfReader(str(out)).get_fields() or {}
-    # after flattening the field is no longer an editable widget
-    assert not fields or not fields.get("full_name") \
-        or not (fields["full_name"].get("/_States_"))
+@pytest.fixture
+def repeated_widget_form(tmp_path):
+    """One terminal text field with a widget on each page, plus unrelated controls."""
+    raw = tmp_path / "unlinked.pdf"
+    canvas = rl_canvas.Canvas(str(raw), pagesize=(612, 792))
+    for index in range(2):
+        canvas.drawString(72, 700, f"Form page {index + 1}")
+        canvas.acroForm.textfield(
+            name=f"widget_{index}", x=72, y=600, width=220, height=24,
+            fillColor=white, borderColor=black, textColor=black,
+        )
+        if index == 0:
+            canvas.acroForm.checkbox(name="agree", x=72, y=550)
+            canvas.textAnnotation("Retained note", Rect=(330, 540, 360, 570))
+        canvas.showPage()
+    canvas.save()
+
+    writer = PdfWriter(clone_from=PdfReader(raw))
+    fields = writer._root_object["/AcroForm"]["/Fields"]
+    refs = [
+        next(ref for ref in page["/Annots"] if ref.get_object().get("/T") == f"widget_{index}")
+        for index, page in enumerate(writer.pages)
+    ]
+    first = refs[0].get_object()
+    field = DictionaryObject({NameObject(key): first[key] for key in ("/FT", "/Ff", "/V", "/DA")})
+    field[NameObject("/T")] = TextStringObject("full_name")
+    field[NameObject("/Kids")] = ArrayObject(refs)
+    field_ref = writer._add_object(field)
+    for ref in refs:
+        widget = ref.get_object()
+        for key in ("/FT", "/Ff", "/T", "/V", "/DV", "/DA"):
+            widget.pop(NameObject(key), None)
+        widget[NameObject("/Parent")] = field_ref
+    fields[:] = [ref for ref in fields if ref not in refs] + [field_ref]
+
+    path = tmp_path / "form-with-repeated-widgets.pdf"
+    with path.open("wb") as stream:
+        writer.write(stream)
+    original = path.read_bytes(), path.stat().st_mtime_ns
+    yield path
+    assert (path.read_bytes(), path.stat().st_mtime_ns) == original
+
+
+def annotation_identity(ref):
+    annotation = ref.get_object()
+    subtype = annotation["/Subtype"]
+    if subtype != "/Widget":
+        return subtype, annotation.get("/Contents")
+    field = annotation.get("/Parent", annotation).get_object()
+    return subtype, annotation.get("/T", field.get("/T"))
+
+
+def annotation_summary(reader):
+    return [[annotation_identity(ref) for ref in page.get("/Annots", [])] for page in reader.pages]
+
+
+def fill_by_cli(source, output, value, *, flatten=False):
+    args = ["forms", str(source), "--fill", f"full_name={value}", "-o", str(output)]
+    return main([*args, "--flatten"] if flatten else args)
+
+
+def flatten_supported():
+    return "flatten" in inspect.signature(PdfWriter.update_page_form_field_values).parameters
+
+
+def test_flatten_removes_only_filled_field_and_widgets(repeated_widget_form, tmp_path, capsys):
+    out = tmp_path / "flattened.pdf"
+    result = fill_by_cli(repeated_widget_form, out, "Baked In", flatten=True)
+    if not flatten_supported():
+        report = capsys.readouterr()
+        assert result != 0
+        assert "cannot flatten" in report.err
+        assert not report.out
+        assert not out.exists()
+        return
+
+    assert result == 0
+    flattened = PdfReader(out)
+    # Appearance is in each page's content, not merely the still-editable form value.
+    assert all("Baked In" in page.extract_text() for page in flattened.pages)
+    assert annotation_summary(flattened) == [[("/Widget", "agree"), ("/Text", "Retained note")], []]
+    fields = flattened.get_fields() or {}
+    assert set(fields) == {"agree"}
+    assert fields["agree"]["/V"] == "/Off"
+
+
+def test_fill_without_flatten_keeps_fields_editable(repeated_widget_form, tmp_path):
+    out = tmp_path / "filled.pdf"
+    assert fill_by_cli(repeated_widget_form, out, "Baked In") == 0
+    filled = PdfReader(out)
+    assert filled.get_fields()["full_name"]["/V"] == "Baked In"
+    assert annotation_summary(filled) == [
+        [("/Widget", "full_name"), ("/Widget", "agree"), ("/Text", "Retained note")],
+        [("/Widget", "full_name")],
+    ]
+    assert all("Baked In" not in page.extract_text() for page in filled.pages)
+    refilled = tmp_path / "refilled.pdf"
+    assert fill_by_cli(out, refilled, "Still Editable") == 0
+    assert PdfReader(refilled).get_fields()["full_name"]["/V"] == "Still Editable"
+
+
+def test_flatten_draws_text_with_annotations_hidden(repeated_widget_form, tmp_path):
+    if not flatten_supported():
+        pytest.skip("this dependency cannot bake appearances")
+    pdfium = pytest.importorskip("pypdfium2", reason="optional render dependency")
+    out = tmp_path / "rasterized-flattened.pdf"
+    assert fill_by_cli(repeated_widget_form, out, "Baked In", flatten=True) == 0
+    for path, baked in ((repeated_widget_form, False), (out, True)):
+        with closing(pdfium.PdfDocument(str(path))) as document:
+            for page_index in range(len(document)):
+                with closing(document[page_index]) as page:
+                    with closing(page.get_textpage()) as text:
+                        assert ("Baked In" in text.get_text_range()) == baked
+                    with closing(page.render(scale=2, draw_annots=False)) as bitmap:
+                        # Crop just inside the text rectangle, excluding its border.
+                        interior = bitmap.to_pil().crop((156, 348, 572, 372)).convert("L")
+                        assert (interior.getextrema()[0] < 255) == baked
+
+
+def test_flatten_preserves_a_namesake_in_a_nested_group(tmp_path):
+    if not flatten_supported():
+        pytest.skip("this dependency cannot bake appearances")
+
+    raw = tmp_path / "unlinked-namesake.pdf"
+    canvas = rl_canvas.Canvas(str(raw), pagesize=(612, 792))
+    canvas.drawString(72, 700, "Nested form")
+    canvas.acroForm.textfield(name="full_name", x=72, y=600, width=220, height=24)
+    canvas.acroForm.textfield(
+        name="nested_widget", value="Original Nested Value", x=72, y=550, width=220, height=24,
+    )
+    canvas.textAnnotation("Retained note", Rect=(330, 540, 360, 570))
+    canvas.save()
+
+    writer = PdfWriter(clone_from=PdfReader(raw))
+    fields = writer._root_object["/AcroForm"]["/Fields"]
+    nested_ref = next(ref for ref in fields if ref.get_object().get("/T") == "nested_widget")
+    group = DictionaryObject({
+        NameObject("/T"): TextStringObject("group"),
+        NameObject("/Kids"): ArrayObject([nested_ref]),
+    })
+    group_ref = writer._add_object(group)
+    nested = nested_ref.get_object()
+    nested[NameObject("/T")] = TextStringObject("full_name")
+    nested[NameObject("/Parent")] = group_ref
+    fields[fields.index(nested_ref)] = group_ref
+
+    source = tmp_path / "form-with-nested-namesake.pdf"
+    with source.open("wb") as stream:
+        writer.write(stream)
+    original = source.read_bytes(), source.stat().st_mtime_ns
+    assert PdfReader(source).get_fields()["group.full_name"]["/V"] == "Original Nested Value"
+
+    out = tmp_path / "flattened-namesake.pdf"
+    assert fill_by_cli(source, out, "Baked In", flatten=True) == 0
+    assert (source.read_bytes(), source.stat().st_mtime_ns) == original
+    flat = PdfReader(out)
+    retained = flat.get_fields() or {}
+    assert retained["group.full_name"]["/V"] == "Original Nested Value"
+    assert "full_name" not in retained
+    root_fields = flat.trailer["/Root"]["/AcroForm"]["/Fields"]
+    assert [ref.get_object()["/T"] for ref in root_fields] == ["group"]
+    group_children = root_fields[0].get_object()["/Kids"]
+    assert len(group_children) == 1
+    page = flat.pages[0]
+    assert "Baked In" in page.extract_text()
+    assert annotation_summary(flat) == [[("/Widget", "full_name"), ("/Text", "Retained note")]]
+    remaining_widget_ref = page["/Annots"][0]
+    assert remaining_widget_ref == group_children[0]
+
+
+def test_flatten_draws_the_checked_checkbox_appearance(form_pdf, tmp_path):
+    if not flatten_supported():
+        pytest.skip("this dependency cannot bake appearances")
+
+    original = PdfReader(form_pdf)
+    checkbox = next(
+        ref.get_object() for ref in original.pages[0]["/Annots"] if ref.get_object()["/T"] == "agree"
+    )
+    checked_appearance = checkbox["/AP"]["/N"]["/Yes"].get_data()
+    out = tmp_path / "checked.pdf"
+    assert main(["forms", str(form_pdf), "--fill", "agree=/Yes", "--flatten", "-o", str(out)]) == 0
+    flat = PdfReader(out)
+    page = flat.pages[0]
+    rendered = page["/Resources"]["/XObject"]
+    assert any(
+        rendered[operands[0]].get_data() == checked_appearance
+        for operands, operator in page.get_contents().operations if operator == b"Do"
+    )
+    assert annotation_summary(flat) == [[("/Widget", "full_name")]]
+    assert set(flat.get_fields() or {}) == {"full_name"}
+
+
+@pytest.fixture
+def off_origin_checkbox_form(form_pdf, tmp_path):
+    writer = PdfWriter(clone_from=PdfReader(form_pdf))
+    checkbox = next(
+        ref.get_object() for ref in writer.pages[0]["/Annots"] if ref.get_object()["/T"] == "agree"
+    )
+    appearance = DecodedStreamObject()
+    appearance[NameObject("/Type")] = NameObject("/XObject")
+    appearance[NameObject("/Subtype")] = NameObject("/Form")
+    appearance[NameObject("/BBox")] = ArrayObject(NumberObject(n) for n in (1000, 1000, 1020, 1020))
+    appearance[NameObject("/Matrix")] = ArrayObject(NumberObject(n) for n in (1, 0, 0, 1, 0, 0))
+    appearance.set_data(b"0 g\n1000 1000 20 20 re f\n")
+    checkbox["/AP"]["/N"][NameObject("/Yes")] = writer._add_object(appearance)
+
+    path = tmp_path / "off-origin-checkbox.pdf"
+    with path.open("wb") as stream:
+        writer.write(stream)
+    original = path.read_bytes(), path.stat().st_mtime_ns
+    yield path
+    assert (path.read_bytes(), path.stat().st_mtime_ns) == original
+
+
+def test_fill_renders_off_origin_checkbox_as_a_live_widget(off_origin_checkbox_form, tmp_path):
+    pdfium = pytest.importorskip("pypdfium2", reason="optional render dependency")
+    out = tmp_path / "filled.pdf"
+    assert main(["forms", str(off_origin_checkbox_form), "--fill", "agree=/Yes", "-o", str(out)]) == 0
+    assert PdfReader(out).get_fields()["agree"]["/V"] == "/Yes"
+    with closing(pdfium.PdfDocument(str(out))) as document:
+        document.init_forms()
+        with closing(document[0]) as page, closing(page.render(draw_annots=True)) as bitmap:
+            # Normal widgets map the shifted black box into the original checkbox rectangle.
+            interior = bitmap.to_pil().crop((77, 227, 87, 237)).convert("L")
+            assert interior.getextrema() == (0, 0)
+
+
+@pytest.mark.parametrize("overwrite", [False, True], ids=["new", "overwrite"])
+def test_flatten_rejects_off_origin_appearance_without_writing(
+    off_origin_checkbox_form, tmp_path, capsys, overwrite,
+):
+    if not flatten_supported():
+        pytest.skip("this dependency cannot bake appearances")
+
+    out = tmp_path / "flattened.pdf"
+    args = ["forms", str(off_origin_checkbox_form), "--fill", "agree=/Yes", "--flatten", "-o", str(out)]
+    if overwrite:
+        out.write_bytes(b"previous output\n")
+        prior = out.read_bytes(), out.stat().st_mtime_ns
+        args.append("--overwrite")
+
+    assert main(args) == 1
+    report = capsys.readouterr()
+    assert not report.out
+    assert "agree" in report.err
+    assert "unsupported appearance placement" in report.err.lower()
+    assert set(tmp_path.glob("flattened*.pdf")) == ({out} if overwrite else set())
+    if overwrite:
+        assert (out.read_bytes(), out.stat().st_mtime_ns) == prior
+
+
+def test_flatten_draws_at_widget_after_existing_page_transform(form_pdf, tmp_path):
+    if not flatten_supported():
+        pytest.skip("this dependency cannot bake appearances")
+    pdfium = pytest.importorskip("pypdfium2", reason="optional render dependency")
+
+    writer = PdfWriter(clone_from=PdfReader(form_pdf))
+    page = writer.pages[0]
+    contents = DecodedStreamObject()
+    # Leave a valid translation active at the end of the original page.
+    contents.set_data(page.get_contents().get_data() + b"\n1 0 0 1 600 0 cm\n")
+    page[NameObject("/Contents")] = writer._add_object(contents)
+    source = tmp_path / "page-with-translation.pdf"
+    with source.open("wb") as stream:
+        writer.write(stream)
+    original = source.read_bytes(), source.stat().st_mtime_ns
+
+    prior = tmp_path / "flattened.pdf"
+    prior.write_bytes(b"existing output\n")
+    prior_content = prior.read_bytes(), prior.stat().st_mtime_ns
+    assert main(["forms", str(source), "--fill", "agree=/Yes", "--flatten", "-o", str(prior)]) == 0
+    assert (source.read_bytes(), source.stat().st_mtime_ns) == original
+    assert (prior.read_bytes(), prior.stat().st_mtime_ns) == prior_content
+    out = tmp_path / "flattened_2.pdf"
+    flattened = PdfReader(out)
+    assert annotation_summary(flattened) == [[("/Widget", "full_name")]]
+    assert set(flattened.get_fields() or {}) == {"full_name"}
+    assert "FORM PAGE" in flattened.pages[0].extract_text()
+
+    def render_content(path):
+        with closing(pdfium.PdfDocument(str(path))) as document:
+            with closing(document[0]) as pdf_page:
+                with closing(pdf_page.render(draw_annots=False)) as bitmap:
+                    return bitmap.to_pil().convert("L")
+
+    before = render_content(source)
+    after = render_content(out)
+    heading = (60, 70, 200, 103)
+    assert before.crop(heading).getextrema()[0] < 255
+    assert before.crop(heading).tobytes() == after.crop(heading).tobytes()
+    checkbox_interior = (77, 227, 87, 237)
+    assert before.crop(checkbox_interior).getextrema() == (255, 255)
+    assert after.crop(checkbox_interior).getextrema()[0] < 100
 
 
 def test_load_fill_values_pairs_and_json(tmp_path):
