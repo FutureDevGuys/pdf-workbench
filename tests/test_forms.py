@@ -25,6 +25,57 @@ CHOICE_SELECTION = ["Alpha", "Béta"]
 CHOICE_LITERAL = repr(CHOICE_SELECTION)
 
 
+@pytest.mark.parametrize("value", ["", "  First line\r\n\r\nSecond line = literal\nLast line  "])
+@pytest.mark.parametrize("use_json", [False, True])
+def test_interactive_text_fills_preserve_literal_value_and_line_breaks(
+    value, use_json, tmp_path, capsys,
+):
+    source = tmp_path / "source.pdf"
+    canvas = rl_canvas.Canvas(str(source), pagesize=(420, 280))
+    canvas.drawString(20, 250, "Notes")
+    canvas.acroForm.textfield(
+        name="notes", value="Original draft", fieldFlags="multiline",
+        x=20, y=80, width=300, height=150, fontSize=11,
+    )
+    canvas.acroForm.textfield(
+        name="other", value="Unchanged", x=20, y=30, width=140, height=22,
+    )
+    canvas.showPage()
+    canvas.save()
+    original_bytes = source.read_bytes()
+    output = tmp_path / "filled.pdf"
+    if use_json:
+        values = tmp_path / "values.json"
+        values.write_text(json.dumps({"notes": value}), encoding="utf-8")
+        args = ["--fill-json", str(values)]
+    else:
+        args = ["--fill", f"notes={value}"]
+
+    assert main(["forms", str(source), *args, "-o", str(output)]) == 0
+    capsys.readouterr()
+    assert main(["forms", str(output), "--json"]) == 0
+    displayed = json.loads(capsys.readouterr().out)
+    assert displayed["notes"] == {"type": "Tx", "value": value, "states": []}
+    assert displayed["other"]["value"] == "Unchanged"
+    assert source.read_bytes() == original_bytes
+
+    filled = PdfReader(output)
+    original = PdfReader(source)
+    assert filled.get_fields()["notes"]["/V"] == value
+    widget, sibling = (ref.get_object() for ref in filled.pages[0]["/Annots"])
+    assert (widget["/T"], widget["/FT"], widget["/V"]) == ("notes", "/Tx", value)
+    assert widget["/Ff"] == original.pages[0]["/Annots"][0].get_object()["/Ff"]
+    assert sibling["/AP"]["/N"].get_data() == (
+        original.pages[0]["/Annots"][1].get_object()["/AP"]["/N"].get_data()
+    )
+    appearance = ContentStream(widget["/AP"]["/N"], filled)
+    lines = [str(arguments[0]) for arguments, op in appearance.operations if op == b"Tj"]
+    if value:
+        assert lines == value.splitlines()
+    else:
+        assert not any(lines)
+
+
 @pytest.fixture
 def choice_form_pdf(form_pdf, tmp_path):
     writer = PdfWriter(clone_from=PdfReader(form_pdf))

@@ -427,15 +427,20 @@ def _fill_live_fields(writer: PdfWriter, fields: Dict, values: Dict[str, str]) -
             field = selected[name]
             # Validation accepts a missing /FT here only for inherited text.
             inherited_type = type_key not in field
-            text_field = inherited_type or field[type_key] in ("/Tx", "/Ch")
+            field_type = "/Tx" if inherited_type else field[type_key]
+            text_field = field_type in ("/Tx", "/Ch")
+            value = values[name]
+            # Older pypdf renders CRLF as two line breaks.
+            # Normalize the text passed to the appearance writer, not the saved /V.
+            appearance_value = value.replace("\r\n", "\n") if field_type == "/Tx" else value
             before = _detach_text_appearance(writer, widget, name) if text_field else None
             if inherited_type:
                 field[type_key] = NameObject("/Tx")
             try:
                 if legacy_fields and text_field and widget is not field:
-                    _fill_legacy_text_widget(writer, page, ref, field, name, values[name])
+                    _fill_legacy_text_widget(writer, page, ref, field, name, appearance_value)
                 else:
-                    _update_widget(writer, page, ref, name, values[name])
+                    _update_widget(writer, page, ref, name, appearance_value)
             finally:
                 if inherited_type:
                     field.pop(type_key, None)
@@ -445,11 +450,13 @@ def _fill_live_fields(writer: PdfWriter, fields: Dict, values: Dict[str, str]) -
                 if (
                     not isinstance(normal, StreamObject)
                     or normal is before
-                    or field.get("/V") != values[name]
+                    or field.get("/V") != appearance_value
                 ):
                     # In particular, older pypdf releases can update a parent
                     # field value but not generate a separate text widget's AP.
                     raise WorkbenchError(f"Cannot fill field {name!r}: pypdf did not update its text appearance.")
+                if value != appearance_value:
+                    field[NameObject("/V")] = TextStringObject(value)
             updated.add(name)
     if missing := set(values) - updated:
         names = ", ".join(sorted(missing))
