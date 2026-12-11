@@ -6,15 +6,8 @@ import difflib
 from pathlib import Path
 from typing import Dict, List, Optional
 
-from .errors import WorkbenchError
 from .pdfio import get_pdf_reader
-
-
-def _extract_page_text(reader, path: Path, page: int) -> str:
-    try:
-        return reader.pages[page - 1].extract_text() or ""
-    except Exception as exc:
-        raise WorkbenchError(f"Could not extract text from {path} (page {page}).") from exc
+from .textops import _extract_page_text
 
 
 def compare_pdfs(first: Path, second: Path, password: Optional[str] = None) -> Dict:
