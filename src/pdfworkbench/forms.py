@@ -226,6 +226,12 @@ def _copy_page_drawing_resources(page) -> DictionaryObject:
     return resources.setdefault(NameObject("/XObject"), DictionaryObject())
 
 
+def _appearance_value(field_type: str, value: str) -> str:
+    # Older pypdf renders CRLF as two line breaks. Normalize only text
+    # appearances; editable fields retain the original value in /V.
+    return value.replace("\r\n", "\n") if field_type == "/Tx" else value
+
+
 def _update_widget(writer: PdfWriter, page, ref, name: str, value: str, **kwargs) -> None:
     # pypdf also matches the unqualified /T. Present only the exact selected
     # widget so a short name cannot modify another field with the same name.
@@ -271,7 +277,8 @@ def _paint_widget(writer: PdfWriter, page, ref, name: str, value: str,
         # text stamp name from the widget rather than its owning field.
         for owner in owners:
             owner[mapping_key] = TextStringObject(mapping_name)
-        _update_widget(writer, page, ref, mapping_name, value, flatten=True)
+        _update_widget(writer, page, ref, mapping_name, _appearance_value(field["/FT"], value),
+                       flatten=True)
     finally:
         for owner, previous in zip(owners, mappings):
             if previous is None:
@@ -463,9 +470,7 @@ def _fill_live_fields(writer: PdfWriter, fields: Dict, values: Dict[str, str]) -
             field_type = "/Tx" if inherited_type else field[type_key]
             text_field = field_type in ("/Tx", "/Ch")
             value = values[name]
-            # Older pypdf renders CRLF as two line breaks.
-            # Normalize the text passed to the appearance writer, not the saved /V.
-            appearance_value = value.replace("\r\n", "\n") if field_type == "/Tx" else value
+            appearance_value = _appearance_value(field_type, value)
             before = _detach_text_appearance(writer, widget, name) if text_field else None
             if inherited_type:
                 field[type_key] = NameObject("/Tx")

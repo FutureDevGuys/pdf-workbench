@@ -238,6 +238,39 @@ def flatten_supported():
     return "flatten" in inspect.signature(PdfWriter.update_page_form_field_values).parameters
 
 
+def test_flatten_multiline_text_treats_crlf_as_one_line_break(tmp_path):
+    if not flatten_supported():
+        pytest.skip("Installed pypdf does not support flattening.")
+    source = tmp_path / "notes.pdf"
+    canvas = rl_canvas.Canvas(str(source), pagesize=(420, 200))
+    canvas.drawString(20, 178, "Notes")
+    canvas.acroForm.textfield(
+        name="notes", value="Draft", fieldFlags="multiline",
+        x=20, y=78, width=300, height=30, fontSize=11,
+    )
+    canvas.acroForm.textfield(name="other", value="Unchanged", x=20, y=30, width=140, height=22)
+    canvas.showPage()
+    canvas.save()
+    original = source.read_bytes()
+    values = tmp_path / "values.json"
+    values.write_text(json.dumps({"notes": "Alpha\r\nBravo"}), encoding="utf-8")
+    output = tmp_path / "flattened.pdf"
+
+    assert main([
+        "forms", str(source), "--fill-json", str(values), "--flatten", "-o", str(output),
+    ]) == 0
+    filled = PdfReader(output)
+    fields = filled.get_fields()
+    assert set(fields) == {"other"}
+    assert fields["other"]["/V"] == "Unchanged"
+    appearances = filled.pages[0]["/Resources"]["/XObject"]
+    assert len(appearances) == 1
+    appearance = ContentStream(next(iter(appearances.values())).get_object(), filled)
+    lines = [str(args[0]) for args, op in appearance.operations if op == b"Tj"]
+    assert lines == ["Alpha", "Bravo"]
+    assert source.read_bytes() == original
+
+
 def test_flatten_removes_only_filled_field_and_widgets(repeated_widget_form, tmp_path, capsys):
     out = tmp_path / "flattened.pdf"
     result = fill_by_cli(repeated_widget_form, out, "Baked In", flatten=True)
