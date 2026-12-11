@@ -16,6 +16,7 @@ from pypdf.generic import (
     NameObject,
     NullObject,
     StreamObject,
+    TextStringObject,
 )
 
 from .errors import WorkbenchError
@@ -180,29 +181,53 @@ def _copy_page_drawing_resources(page) -> DictionaryObject:
     return resources.setdefault(NameObject("/XObject"), DictionaryObject())
 
 
+def _widget_mapping_name(xobjects: DictionaryObject) -> str:
+    # pypdf uses the mapping name as the suffix of its page-local /Fm_ resource.
+    index = len(xobjects)
+    while True:
+        name = f"pdfworkbench_widget_{index}"
+        if NameObject(f"/Fm_{name}") not in xobjects:
+            return name
+        index += 1
+
+
 def _paint_widget(writer: PdfWriter, page, ref, name: str, value: str,
-                  field_type: str, xobjects: DictionaryObject) -> NameObject:
+                  field: DictionaryObject, xobjects: DictionaryObject) -> NameObject:
     widget = ref.get_object()
     hidden = AnnotationFlag.INVISIBLE | AnnotationFlag.HIDDEN | AnnotationFlag.NO_VIEW
     rect = _box_coordinates(widget.get("/Rect"))
     if int(widget.get("/F", 0)) & hidden or rect is None:
         raise WorkbenchError(f"Cannot flatten field {name!r}: widget is hidden or has no area.")
-    if field_type != "/Btn":
+    if field.get("/FT") != "/Btn":
         # pypdf replaces existing text appearance streams in-place, which can
         # also change an unrelated widget sharing that stream. Allocate a new one.
         widget.pop(NameObject("/AP"), None)
     existing = set(xobjects)
     annots_key = NameObject("/Annots")
     original = page.raw_get(annots_key)
+    mapping_key = NameObject("/TM")
+    mapping_name = _widget_mapping_name(xobjects)
+    owners = (field,) if field is widget else (field, widget)
+    mappings = [owner.raw_get(mapping_key) if mapping_key in owner else None for owner in owners]
     try:
+        # The native writer reuses existing /Fm_ names. Give each selected
+        # widget its own temporary mapping name without changing its real /T.
+        # Older pypdf derives a text stamp's name from the widget itself.
+        for owner in owners:
+            owner[mapping_key] = TextStringObject(mapping_name)
         # pypdf also matches the unqualified /T. Present only the exact selected
         # widget so a short name cannot modify another field with the same name.
         page[annots_key] = ArrayObject([ref])
         writer.update_page_form_field_values(
-            page, {name: value}, auto_regenerate=None, flatten=True,
+            page, {mapping_name: value}, auto_regenerate=None, flatten=True,
         )
     finally:
         page[annots_key] = original
+        for owner, previous in zip(owners, mappings):
+            if previous is None:
+                owner.pop(mapping_key, None)
+            else:
+                owner[mapping_key] = previous
     added = set(xobjects) - existing
     if len(added) == 1:
         name_added = added.pop()
@@ -275,7 +300,7 @@ def _flatten_form_fields(writer: PdfWriter, values: Dict[str, str]) -> None:
                 _isolate_page_graphics(writer, page, page_number)
                 xobjects = _copy_page_drawing_resources(page)
             drawn.add(_paint_widget(
-                writer, page, ref, name, values[name], selected[name]["/FT"], xobjects,
+                writer, page, ref, name, values[name], selected[name], xobjects,
             ))
             to_remove.add(identifier)
             placed.add(identifier)
