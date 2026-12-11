@@ -101,6 +101,10 @@ def _target_widgets(
         else:
             raise WorkbenchError(f"Cannot {operation} field {name!r}: no usable widgets.")
         for widget in own_widgets:
+            if operation == "fill" and field_type == "/Tx" and _has_visible_zero_area(widget, field):
+                raise WorkbenchError(
+                    f"Cannot fill field {name!r}: visible text widget has a zero-area rectangle."
+                )
             if id(widget) in widgets:
                 raise WorkbenchError(f"Cannot {operation} field {name!r}: ambiguous widget reference.")
             widgets[id(widget)] = name
@@ -118,6 +122,35 @@ def _coordinates(obj, count: int) -> Optional[Tuple[float, ...]]:
     except OverflowError:
         return None
     return values if all(map(isfinite, values)) else None
+
+
+def _has_visible_zero_area(widget: DictionaryObject, field: DictionaryObject) -> bool:
+    rect = widget.get("/Rect")
+    if _coordinates(rect, 4) is None:
+        return False
+    # Use the stored numbers for equality: do not round large integers or
+    # reject reversed corners (which still describe an area).
+    rect = rect.get_object()
+    if rect[0] != rect[2] and rect[1] != rect[3]:
+        return False
+
+    flags = widget["/F"] if "/F" in widget else 0
+    exempt = (
+        AnnotationFlag.INVISIBLE | AnnotationFlag.HIDDEN
+        | AnnotationFlag.NO_VIEW | AnnotationFlag.READ_ONLY
+    )
+    if not isinstance(flags, int) or flags & exempt:
+        return False
+
+    # Keep data-only fills of read-only fields, including an inherited /Ff.
+    seen = set()
+    while isinstance(field, DictionaryObject) and id(field) not in seen:
+        seen.add(id(field))
+        if "/Ff" in field:
+            flags = field["/Ff"]
+            return isinstance(flags, int) and not bool(flags & FieldDictionaryAttributes.FfBits.ReadOnly)
+        field = field["/Parent"] if "/Parent" in field else None
+    return field is None
 
 
 def _box_coordinates(box) -> Optional[Tuple[float, ...]]:
