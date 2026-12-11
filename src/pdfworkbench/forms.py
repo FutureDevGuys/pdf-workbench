@@ -3,13 +3,20 @@ from __future__ import annotations
 
 import inspect
 import json
-from math import isfinite
+from math import isclose, isfinite
 from pathlib import Path
-from typing import Dict, Optional
+from typing import Dict, Optional, Tuple
 
 from pypdf import PdfWriter
 from pypdf.constants import AnnotationFlag, FieldDictionaryAttributes
-from pypdf.generic import ArrayObject, DictionaryObject, NameObject, StreamObject
+from pypdf.generic import (
+    ArrayObject,
+    ContentStream,
+    DictionaryObject,
+    NameObject,
+    NullObject,
+    StreamObject,
+)
 
 from .errors import WorkbenchError
 from .pdfio import get_pdf_reader, write_pdf
@@ -87,26 +94,89 @@ def _flatten_targets(writer: PdfWriter, values: Dict[str, str]):
     return selected, widgets
 
 
-def _box_has_area(box) -> bool:
-    box = box.get_object() if box is not None else None
-    if not isinstance(box, ArrayObject) or len(box) != 4:
+def _coordinates(obj, count: int) -> Optional[Tuple[float, ...]]:
+    obj = obj.get_object() if obj is not None else None
+    if not isinstance(obj, ArrayObject) or len(obj) != count:
+        return None
+    if not all(isinstance(n, (int, float)) for n in obj):
+        return None
+    try:
+        values = tuple(float(n) for n in obj)
+    except OverflowError:
+        return None
+    return values if all(map(isfinite, values)) else None
+
+
+def _box_coordinates(box) -> Optional[Tuple[float, ...]]:
+    coords = _coordinates(box, 4)
+    if coords is None or coords[0] >= coords[2] or coords[1] >= coords[3]:
+        return None
+    return coords
+
+
+def _can_translate_appearance(appearance: StreamObject, rect: Tuple[float, ...]) -> bool:
+    # An interactive viewer maps the transformed appearance box to the widget
+    # rectangle; pypdf's page stamp only translates to the widget's origin.
+    matrix = appearance.get("/Matrix")
+    if matrix is not None and _coordinates(matrix, 6) != (1, 0, 0, 1, 0, 0):
         return False
-    left, bottom, right, top = (float(n) for n in box)
-    return all(map(isfinite, (left, bottom, right, top))) and left < right and bottom < top
+    box = _box_coordinates(appearance.get("/BBox"))
+    expected = (0, 0, rect[2] - rect[0], rect[3] - rect[1])
+    return box is not None and all(
+        isclose(actual, target, rel_tol=0.0, abs_tol=0.01)
+        for actual, target in zip(box, expected)
+    )
+
+
+def _isolate_page_graphics(writer: PdfWriter, page, page_number: int) -> None:
+    key = NameObject("/Contents")
+    raw = page.get(key)
+    original = raw.get_object() if raw is not None else None
+    if original is None or isinstance(original, NullObject):
+        page.pop(key, None)
+        return
+    if (
+        not isinstance(original, (ArrayObject, StreamObject))
+        or isinstance(original, ArrayObject)
+        and any(not isinstance(ref.get_object(), (StreamObject, NullObject)) for ref in original)
+    ):
+        raise WorkbenchError(f"Cannot flatten forms: invalid page content (page {page_number}).")
+    content = page.get_contents()
+    if content is None:
+        raise WorkbenchError(f"Cannot flatten forms: invalid page content (page {page_number}).")
+
+    # Verify we can restore the original graphics state before pypdf appends a
+    # drawing. A widget is normally unaffected by the page's final clip or CTM.
+    data = content.get_data()
+    depth = 0
+    unbalanced = WorkbenchError(
+        f"Cannot flatten forms: unbalanced page graphics state (page {page_number})."
+    )
+    for operands, op in content.operations:
+        if op in (b"q", b"Q"):
+            depth += 1 if op == b"q" else -1
+            if operands or depth < 0:
+                raise unbalanced
+    if depth:
+        raise unbalanced
+
+    fresh = ContentStream(None, writer)
+    fresh.set_data(data)
+    fresh.isolate_graphics_state()
+    # Detach before replacing: pypdf may otherwise nullify or overwrite the
+    # original content objects, which other pages are allowed to share.
+    del page[key]
+    page.replace_contents(fresh)
 
 
 def _copy_page_drawing_resources(page) -> DictionaryObject:
-    # pypdf mutates the resource maps (and sometimes the contents array) in place.
-    # Isolate these from other pages that share or inherit them.
+    # pypdf mutates these resource maps in place; other pages may share them.
     inherited = page.get_inherited("/Resources")
     resources = DictionaryObject(inherited.get_object()) if inherited else DictionaryObject()
     for key in ("/Font", "/XObject"):
         if key in resources:
             resources[NameObject(key)] = DictionaryObject(resources[key])
     page[NameObject("/Resources")] = resources
-    contents = page.get("/Contents")
-    if contents is not None and isinstance(contents.get_object(), ArrayObject):
-        page[NameObject("/Contents")] = ArrayObject(contents.get_object())
     return resources.setdefault(NameObject("/XObject"), DictionaryObject())
 
 
@@ -114,7 +184,8 @@ def _paint_widget(writer: PdfWriter, page, ref, name: str, value: str,
                   field_type: str, xobjects: DictionaryObject) -> NameObject:
     widget = ref.get_object()
     hidden = AnnotationFlag.INVISIBLE | AnnotationFlag.HIDDEN | AnnotationFlag.NO_VIEW
-    if int(widget.get("/F", 0)) & hidden or not _box_has_area(widget.get("/Rect")):
+    rect = _box_coordinates(widget.get("/Rect"))
+    if int(widget.get("/F", 0)) & hidden or rect is None:
         raise WorkbenchError(f"Cannot flatten field {name!r}: widget is hidden or has no area.")
     if field_type != "/Btn":
         # pypdf replaces existing text appearance streams in-place, which can
@@ -139,9 +210,10 @@ def _paint_widget(writer: PdfWriter, page, ref, name: str, value: str,
         if (
             isinstance(appearance, StreamObject)
             and appearance.get("/Subtype") == "/Form"
-            and _box_has_area(appearance.get("/BBox"))
             and appearance.get_data()
         ):
+            if not _can_translate_appearance(appearance, rect):
+                raise WorkbenchError(f"Cannot flatten field {name!r}: unsupported appearance placement.")
             return name_added
     raise WorkbenchError(f"Cannot flatten field {name!r}: no distinct usable appearance was drawn.")
 
@@ -177,7 +249,7 @@ def _flatten_form_fields(writer: PdfWriter, values: Dict[str, str]) -> None:
     placed = set()
     painted_pages = []
     button_states = set()
-    for page in writer.pages:
+    for page_number, page in enumerate(writer.pages, 1):
         refs = page.get("/Annots")
         if refs is None:
             continue
@@ -200,6 +272,7 @@ def _flatten_form_fields(writer: PdfWriter, values: Dict[str, str]) -> None:
             if identifier in placed:
                 raise WorkbenchError(f"Cannot flatten field {name!r}: widget is placed more than once.")
             if xobjects is None:
+                _isolate_page_graphics(writer, page, page_number)
                 xobjects = _copy_page_drawing_resources(page)
             drawn.add(_paint_widget(
                 writer, page, ref, name, values[name], selected[name]["/FT"], xobjects,

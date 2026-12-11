@@ -4,7 +4,14 @@ from contextlib import closing
 
 import pytest
 from pypdf import PdfReader, PdfWriter
-from pypdf.generic import ArrayObject, DictionaryObject, NameObject, NumberObject, TextStringObject
+from pypdf.generic import (
+    ArrayObject,
+    DecodedStreamObject,
+    DictionaryObject,
+    NameObject,
+    NumberObject,
+    TextStringObject,
+)
 from reportlab.lib.colors import black, white
 from reportlab.pdfgen import canvas as rl_canvas
 
@@ -303,6 +310,109 @@ def test_flatten_draws_the_checked_checkbox_appearance(form_pdf, tmp_path):
     )
     assert annotation_summary(flat) == [[("/Widget", "full_name")]]
     assert set(flat.get_fields() or {}) == {"full_name"}
+
+
+@pytest.fixture
+def off_origin_checkbox_form(form_pdf, tmp_path):
+    writer = PdfWriter(clone_from=PdfReader(form_pdf))
+    checkbox = next(
+        ref.get_object() for ref in writer.pages[0]["/Annots"] if ref.get_object()["/T"] == "agree"
+    )
+    appearance = DecodedStreamObject()
+    appearance[NameObject("/Type")] = NameObject("/XObject")
+    appearance[NameObject("/Subtype")] = NameObject("/Form")
+    appearance[NameObject("/BBox")] = ArrayObject(NumberObject(n) for n in (1000, 1000, 1020, 1020))
+    appearance[NameObject("/Matrix")] = ArrayObject(NumberObject(n) for n in (1, 0, 0, 1, 0, 0))
+    appearance.set_data(b"0 g\n1000 1000 20 20 re f\n")
+    checkbox["/AP"]["/N"][NameObject("/Yes")] = writer._add_object(appearance)
+
+    path = tmp_path / "off-origin-checkbox.pdf"
+    with path.open("wb") as stream:
+        writer.write(stream)
+    original = path.read_bytes(), path.stat().st_mtime_ns
+    yield path
+    assert (path.read_bytes(), path.stat().st_mtime_ns) == original
+
+
+def test_fill_renders_off_origin_checkbox_as_a_live_widget(off_origin_checkbox_form, tmp_path):
+    pdfium = pytest.importorskip("pypdfium2", reason="optional render dependency")
+    out = tmp_path / "filled.pdf"
+    assert main(["forms", str(off_origin_checkbox_form), "--fill", "agree=/Yes", "-o", str(out)]) == 0
+    assert PdfReader(out).get_fields()["agree"]["/V"] == "/Yes"
+    with closing(pdfium.PdfDocument(str(out))) as document:
+        document.init_forms()
+        with closing(document[0]) as page, closing(page.render(draw_annots=True)) as bitmap:
+            # Normal widgets map the shifted black box into the original checkbox rectangle.
+            interior = bitmap.to_pil().crop((77, 227, 87, 237)).convert("L")
+            assert interior.getextrema() == (0, 0)
+
+
+@pytest.mark.parametrize("overwrite", [False, True], ids=["new", "overwrite"])
+def test_flatten_rejects_off_origin_appearance_without_writing(
+    off_origin_checkbox_form, tmp_path, capsys, overwrite,
+):
+    if not flatten_supported():
+        pytest.skip("this dependency cannot bake appearances")
+
+    out = tmp_path / "flattened.pdf"
+    args = ["forms", str(off_origin_checkbox_form), "--fill", "agree=/Yes", "--flatten", "-o", str(out)]
+    if overwrite:
+        out.write_bytes(b"previous output\n")
+        prior = out.read_bytes(), out.stat().st_mtime_ns
+        args.append("--overwrite")
+
+    assert main(args) == 1
+    report = capsys.readouterr()
+    assert not report.out
+    assert "agree" in report.err
+    assert "unsupported appearance placement" in report.err.lower()
+    assert set(tmp_path.glob("flattened*.pdf")) == ({out} if overwrite else set())
+    if overwrite:
+        assert (out.read_bytes(), out.stat().st_mtime_ns) == prior
+
+
+def test_flatten_draws_at_widget_after_existing_page_transform(form_pdf, tmp_path):
+    if not flatten_supported():
+        pytest.skip("this dependency cannot bake appearances")
+    pdfium = pytest.importorskip("pypdfium2", reason="optional render dependency")
+
+    writer = PdfWriter(clone_from=PdfReader(form_pdf))
+    page = writer.pages[0]
+    contents = DecodedStreamObject()
+    # Leave a valid translation active at the end of the original page.
+    contents.set_data(page.get_contents().get_data() + b"\n1 0 0 1 600 0 cm\n")
+    page[NameObject("/Contents")] = writer._add_object(contents)
+    source = tmp_path / "page-with-translation.pdf"
+    with source.open("wb") as stream:
+        writer.write(stream)
+    original = source.read_bytes(), source.stat().st_mtime_ns
+
+    prior = tmp_path / "flattened.pdf"
+    prior.write_bytes(b"existing output\n")
+    prior_content = prior.read_bytes(), prior.stat().st_mtime_ns
+    assert main(["forms", str(source), "--fill", "agree=/Yes", "--flatten", "-o", str(prior)]) == 0
+    assert (source.read_bytes(), source.stat().st_mtime_ns) == original
+    assert (prior.read_bytes(), prior.stat().st_mtime_ns) == prior_content
+    out = tmp_path / "flattened_2.pdf"
+    flattened = PdfReader(out)
+    assert annotation_summary(flattened) == [[("/Widget", "full_name")]]
+    assert set(flattened.get_fields() or {}) == {"full_name"}
+    assert "FORM PAGE" in flattened.pages[0].extract_text()
+
+    def render_content(path):
+        with closing(pdfium.PdfDocument(str(path))) as document:
+            with closing(document[0]) as pdf_page:
+                with closing(pdf_page.render(draw_annots=False)) as bitmap:
+                    return bitmap.to_pil().convert("L")
+
+    before = render_content(source)
+    after = render_content(out)
+    heading = (60, 70, 200, 103)
+    assert before.crop(heading).getextrema()[0] < 255
+    assert before.crop(heading).tobytes() == after.crop(heading).tobytes()
+    checkbox_interior = (77, 227, 87, 237)
+    assert before.crop(checkbox_interior).getextrema() == (255, 255)
+    assert after.crop(checkbox_interior).getextrema()[0] < 100
 
 
 def test_load_fill_values_pairs_and_json(tmp_path):
