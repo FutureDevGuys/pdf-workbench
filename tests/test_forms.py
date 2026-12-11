@@ -664,3 +664,108 @@ def test_load_fill_values_bad_json(tmp_path):
     jf.write_text("{not json", encoding="utf-8")
     with pytest.raises(WorkbenchError, match="Could not read"):
         load_fill_values(None, jf)
+
+
+@pytest.fixture
+def geometry_text_form(tmp_path):
+    """Two normal text widgets; mutate only the selected target before filling."""
+    template = tmp_path / "template.pdf"
+    canvas = rl_canvas.Canvas(str(template), pagesize=(400, 240))
+    canvas.drawString(20, 224, "Synthetic form")
+    for name, y in (("target", 140), ("neighbor", 83)):
+        canvas.acroForm.textfield(name=name, value="Before", x=20, y=y, width=250, height=26)
+    canvas.showPage()
+    canvas.save()
+
+    def make(case):
+        reader = PdfReader(template)
+        writer = PdfWriter()
+        writer.clone_document_from_reader(reader)
+        target = writer.pages[0]["/Annots"][0].get_object()
+        left, bottom, right, top = target["/Rect"]
+        coordinates = {
+            "width": (left, bottom, left, top),
+            "height": (left, bottom, right, bottom),
+            "reversed": (right, top, left, bottom),
+        }.get(case, (left, bottom, left, top))
+        target[NameObject("/Rect")] = ArrayObject(coordinates)
+        if case in ("hidden", "no-view", "annotation-readonly"):
+            annotation_flags = {"hidden": 2, "no-view": 32, "annotation-readonly": 64}
+            target[NameObject("/F")] = NumberObject(annotation_flags[case])
+        if case == "readonly":
+            target[NameObject("/Ff")] = NumberObject(1)
+        if case == "inherited-readonly":
+            target.pop(NameObject("/Ff"), None)
+            reference = writer.pages[0]["/Annots"][0]
+            parent = writer._add_object(DictionaryObject({
+                NameObject("/T"): TextStringObject("group"),
+                NameObject("/Ff"): NumberObject(1),
+                NameObject("/Kids"): ArrayObject([reference]),
+            }))
+            target[NameObject("/Parent")] = parent
+            writer._root_object["/AcroForm"]["/Fields"][0] = parent
+        path = tmp_path / f"{case}.pdf"
+        with path.open("wb") as file:
+            writer.write(file)
+        return path
+
+    return make
+
+
+@pytest.mark.parametrize("dimension", ["width", "height"])
+def test_fill_refuses_zero_area_visible_text_without_publishing(
+    geometry_text_form, tmp_path, capsys, dimension,
+):
+    source = geometry_text_form(dimension)
+    before = source.read_bytes()
+    output = tmp_path / "refused.pdf"
+    status = main([
+        "forms", str(source), "--fill", "neighbor=Would be written",
+        "--fill", "target=Not drawable", "-o", str(output),
+    ])
+    report = capsys.readouterr()
+    assert (status, "Created:" in report.out, output.exists()) == (1, False, False)
+    assert "target" in report.err and "zero-area rectangle" in report.err
+    assert source.read_bytes() == before
+
+    # The same broken widget is irrelevant when only its valid neighbor is selected.
+    control = tmp_path / "neighbor.pdf"
+    assert main(["forms", str(source), "--fill", "neighbor=Visible", "-o", str(control)]) == 0
+    reader = PdfReader(control)
+    assert reader.get_fields()["target"]["/V"] == "Before"
+    assert reader.get_fields()["neighbor"]["/V"] == "Visible"
+    annotation = reader.pages[0]["/Annots"][1].get_object()
+    assert normal_appearance_text(annotation, reader) == "Visible"
+    assert source.read_bytes() == before
+
+
+@pytest.mark.parametrize(
+    "case", ["reversed", "hidden", "no-view", "readonly", "inherited-readonly", "annotation-readonly"],
+)
+def test_fill_keeps_existing_canonical_behavior_outside_visible_zero_area(
+    geometry_text_form, tmp_path, case,
+):
+    source = geometry_text_form(case)
+    output = tmp_path / "updated.pdf"
+    name = "group.target" if case == "inherited-readonly" else "target"
+    assert main(["forms", str(source), "--fill", f"{name}=Updated", "-o", str(output)]) == 0
+    before = PdfReader(source)
+    after = PdfReader(output)
+    assert after.get_fields()[name]["/V"] == "Updated"
+    assert after.get_fields()["neighbor"]["/V"] == "Before"
+    a = before.pages[0]["/Annots"][0].get_object()
+    b = after.pages[0]["/Annots"][0].get_object()
+    for key in ("/F", "/Ff", "/Rect"):
+        assert a.get(key) == b.get(key)
+
+
+
+def test_zero_area_check_does_not_round_pdf_integer_coordinates():
+    from pdfworkbench.forms import _has_visible_zero_area
+
+    left = 2**55
+    rect = ArrayObject(NumberObject(n) for n in (left, 30, left + 1, 60))
+    widget = DictionaryObject({NameObject("/Rect"): rect})
+    assert not _has_visible_zero_area(widget, widget)
+    rect[2] = NumberObject(left)
+    assert _has_visible_zero_area(widget, widget)
